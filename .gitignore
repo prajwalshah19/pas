@@ -1,0 +1,6 @@
+target/
+*.db
+*.db-*
+.env
+*.pem
+!tests/fixtures/*.pem

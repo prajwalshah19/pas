@@ -1,0 +1,158 @@
+//! Where memory files live. The relay only talks to a `RepoBackend`; GitHub is the
+//! production backend, and an in-memory backend serves development and tests.
+
+pub mod github;
+pub mod memory;
+
+use async_trait::async_trait;
+
+/// Which repo an org's memory is in.
+#[derive(Debug, Clone)]
+pub struct RepoRef {
+    pub installation_id: i64,
+    pub repo_id: i64,
+    pub full_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileBlob {
+    pub sha: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Dir,
+}
+
+#[derive(Debug, Clone)]
+pub struct Entry {
+    /// Full path from the repo root.
+    pub path: String,
+    pub name: String,
+    pub kind: EntryKind,
+    pub size: u64,
+    pub sha: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+}
+
+impl ChangeStatus {
+    pub fn letter(self) -> char {
+        match self {
+            ChangeStatus::Added => 'A',
+            ChangeStatus::Modified => 'M',
+            ChangeStatus::Deleted => 'D',
+            ChangeStatus::Renamed => 'R',
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChangedFile {
+    pub status: ChangeStatus,
+    pub path: String,
+    pub from: Option<String>,
+    pub sha: Option<String>,
+    /// Unified diff hunks, when available.
+    pub patch: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommitInfo {
+    pub sha: String,
+    pub author: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum Compare {
+    /// `base` is an ancestor of `head` (or equal to it).
+    Ahead {
+        files: Vec<ChangedFile>,
+        commits: Vec<CommitInfo>,
+    },
+    /// `base` isn't in `head`'s history.
+    NotAncestor,
+}
+
+/// One file change in a commit. `content: None` deletes the file.
+#[derive(Debug, Clone)]
+pub struct Change {
+    pub path: String,
+    pub content: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Author {
+    pub name: String,
+    pub email: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum CommitOutcome {
+    Committed(String),
+    /// `main` moved since `expected_head`: another write landed first.
+    NotFastForward,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RepoError {
+    #[error("GitHub rate limit; retry after {0}s")]
+    RateLimited(u64),
+    #[error("repo not found or access removed")]
+    NoAccess,
+    #[error("backend: {0}")]
+    Other(String),
+}
+
+impl From<RepoError> for crate::error::ApiError {
+    fn from(e: RepoError) -> Self {
+        use crate::error::ApiError;
+        match e {
+            RepoError::RateLimited(s) => ApiError::RateLimited { retry_after: s },
+            RepoError::NoAccess => ApiError::SetupIncomplete,
+            RepoError::Other(m) => {
+                tracing::warn!(error = %m, "backend error");
+                ApiError::Busy { retry_after: 5 }
+            }
+        }
+    }
+}
+
+pub type RepoResult<T> = Result<T, RepoError>;
+
+#[async_trait]
+pub trait RepoBackend: Send + Sync {
+    /// Current head of `main`. `fresh` skips any cached value (used on the write path).
+    async fn head(&self, r: &RepoRef, fresh: bool) -> RepoResult<String>;
+    async fn read_file(&self, r: &RepoRef, sha: &str, path: &str) -> RepoResult<Option<FileBlob>>;
+    /// `None` if `path` isn't a directory. `path` "" is the root.
+    async fn list_dir(&self, r: &RepoRef, sha: &str, path: &str) -> RepoResult<Option<Vec<Entry>>>;
+    /// Every file in the tree at `sha`.
+    async fn list_all(&self, r: &RepoRef, sha: &str) -> RepoResult<Vec<Entry>>;
+    async fn compare(&self, r: &RepoRef, base: &str, head: &str) -> RepoResult<Compare>;
+    async fn commit(
+        &self,
+        r: &RepoRef,
+        expected_head: &str,
+        changes: &[Change],
+        author: &Author,
+        message: &str,
+    ) -> RepoResult<CommitOutcome>;
+    /// The blob id the backend would give `content` (used as the file's ETag).
+    fn blob_sha(&self, content: &str) -> String;
+    /// Forget cached state for a repo (on a `push` webhook).
+    fn invalidate(&self, _repo_id: i64) {}
+    /// Unix time of the last successful backend call, for `/healthz`.
+    fn last_ok(&self) -> i64 {
+        0
+    }
+}

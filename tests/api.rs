@@ -1,0 +1,831 @@
+//! End-to-end tests of the HTTP API against the in-memory backend.
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use pas::config::{BackendKind, Config};
+use pas::repo::memory::MemoryBackend;
+use pas::state::{AppState, Shared};
+use pas::store::Store;
+use std::sync::Arc;
+use tower::ServiceExt;
+
+struct T {
+    app: Router,
+    st: Shared,
+    mem: Arc<MemoryBackend>,
+    org_id: String,
+    key: String,
+}
+
+struct Resp {
+    status: StatusCode,
+    headers: axum::http::HeaderMap,
+    body: String,
+}
+
+impl Resp {
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|_| panic!("not JSON: {}", self.body))
+    }
+    fn header(&self, k: &str) -> String {
+        self.headers
+            .get(k)
+            .map(|v| v.to_str().unwrap().to_owned())
+            .unwrap_or_default()
+    }
+    fn cookie(&self) -> String {
+        let c = self.header("set-cookie");
+        c.split(';').next().unwrap_or("").to_owned()
+    }
+}
+
+async fn setup(writes_per_hour: i64) -> T {
+    let db = std::env::temp_dir().join(format!("pas-test-{}.db", pas::crypto::random_token(8)));
+    let cfg = Config {
+        base_url: "http://localhost:8080".into(),
+        bind: "127.0.0.1:0".into(),
+        db_url: format!("sqlite://{}?mode=rwc", db.display()),
+        secret_key: [9u8; 32],
+        backend: BackendKind::Memory,
+        github: None,
+        writes_per_hour,
+        dev_login: true,
+    };
+    let store = Store::connect(&cfg.db_url).await.unwrap();
+    let mem = Arc::new(MemoryBackend::new());
+    let st = AppState::new(cfg, store, mem.clone(), None);
+    pas::seed_dev(&st, &mem).await.unwrap();
+    let org = st.store.org_by_slug("dev").await.unwrap().unwrap();
+    let hash = pas::crypto::hash_password("correct horse battery staple");
+    let agent = st
+        .store
+        .create_agent(&org.id, "grok", Some(&hash), None)
+        .await
+        .unwrap();
+    let key = st.store.create_api_key(&agent.id, 86400).await.unwrap();
+    T {
+        app: pas::router(st.clone()),
+        st,
+        mem,
+        org_id: org.id,
+        key,
+    }
+}
+
+impl T {
+    async fn req(
+        &self,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: impl Into<String>,
+    ) -> Resp {
+        let mut b = Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let resp = self
+            .app
+            .clone()
+            .oneshot(b.body(Body::from(body.into())).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        Resp {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    async fn api(
+        &self,
+        method: &str,
+        uri: &str,
+        extra: &[(&str, &str)],
+        body: impl Into<String>,
+    ) -> Resp {
+        let auth = format!("Bearer {}", self.key);
+        let mut h = vec![("authorization", auth.as_str())];
+        h.extend_from_slice(extra);
+        self.req(method, uri, &h, body).await
+    }
+
+    async fn admin_cookie(&self) -> String {
+        self.req("GET", "/auth/dev", &[], "").await.cookie()
+    }
+}
+
+fn csrf_from(html: &str) -> String {
+    let i =
+        html.find("name=\"csrf\" value=\"").expect("csrf field") + "name=\"csrf\" value=\"".len();
+    html[i..].split('"').next().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn agent_reads_writes_and_syncs() {
+    let t = setup(1000).await;
+
+    let r = t.api("GET", "/fs/", &[], "").await;
+    assert_eq!(r.status, 200);
+    assert!(r.body.contains("README.md\t"), "{}", r.body);
+    assert!(r.body.contains("people/"));
+    let c0 = r.header("x-cursor");
+    assert!(!c0.is_empty());
+
+    let r = t.api("GET", "/fs/README.md", &[], "").await;
+    assert_eq!(r.status, 200);
+    assert!(
+        r.body.contains("Dev Owner's memory"),
+        "README should be personalized"
+    );
+    assert!(!r.body.contains("{{"), "no template placeholders left");
+    assert!(r.header("etag").starts_with('"'));
+
+    // create
+    let r = t
+        .api("PUT", "/fs/people/mom.md", &[], "# Mom\n- Birthday May 3\n")
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let sha1 = r.json()["sha"].as_str().unwrap().to_owned();
+
+    let r = t.api("GET", "/fs/people/mom.md", &[], "").await;
+    assert_eq!(r.body, "# Mom\n- Birthday May 3\n");
+    assert_eq!(r.header("etag"), format!("\"{sha1}\""));
+
+    // stale If-Match → 412 with the current content
+    let r = t
+        .api(
+            "PUT",
+            "/fs/people/mom.md",
+            &[("if-match", "\"0000\"")],
+            "# Mom\n",
+        )
+        .await;
+    assert_eq!(r.status, 412);
+    assert_eq!(r.json()["error"]["current"]["sha"], sha1.as_str());
+    assert_eq!(
+        r.json()["error"]["current"]["content"],
+        "# Mom\n- Birthday May 3\n"
+    );
+
+    // matching If-Match → 200
+    let im = format!("\"{sha1}\"");
+    let r = t
+        .api(
+            "PUT",
+            "/fs/people/mom.md",
+            &[("if-match", &im)],
+            "# Mom\n- Birthday May 3\n- Likes tulips\n",
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // identical content is a no-op
+    let r = t
+        .api(
+            "PUT",
+            "/fs/people/mom.md",
+            &[],
+            "# Mom\n- Birthday May 3\n- Likes tulips\n",
+        )
+        .await;
+    assert_eq!(r.json()["unchanged"], true);
+
+    // changes since the first cursor
+    let r = t.api("GET", &format!("/changes?since={c0}"), &[], "").await;
+    assert_eq!(r.status, 200);
+    assert!(r.body.contains("A people/mom.md"), "{}", r.body);
+    let c1 = r
+        .body
+        .lines()
+        .last()
+        .unwrap()
+        .strip_prefix("cursor: ")
+        .unwrap()
+        .to_owned();
+
+    let r = t
+        .api("GET", &format!("/changes?since={c0}&format=diff"), &[], "")
+        .await;
+    assert!(r.body.contains("+- Likes tulips"), "{}", r.body);
+    let r = t
+        .api("GET", &format!("/changes?since={c0}&format=json"), &[], "")
+        .await;
+    let j = r.json();
+    assert_eq!(j["changes"][0]["status"], "A");
+    assert!(
+        j["commits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["author"] == "grok")
+    );
+
+    // nothing new since the latest cursor
+    let r = t.api("GET", &format!("/changes?since={c1}"), &[], "").await;
+    assert_eq!(r.body, format!("cursor: {c1}\n"));
+
+    // first sync lists everything
+    let r = t.api("GET", "/changes", &[], "").await;
+    assert!(r.body.contains("A README.md") && r.body.contains("A people/mom.md"));
+
+    // move, then delete
+    let r = t
+        .api("POST", "/fs/people/mom.md?mv=people/mother.md", &[], "")
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(t.api("GET", "/fs/people/mom.md", &[], "").await.status, 404);
+    let r = t.api("GET", &format!("/changes?since={c1}"), &[], "").await;
+    assert!(
+        r.body.contains("A people/mother.md") && r.body.contains("D people/mom.md"),
+        "{}",
+        r.body
+    );
+    let r = t.api("DELETE", "/fs/people/mother.md", &[], "").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        t.api("DELETE", "/fs/people/mother.md", &[], "")
+            .await
+            .status,
+        404
+    );
+
+    // json listing
+    let r = t.api("GET", "/fs/people/?format=json", &[], "").await;
+    assert!(
+        r.json()["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "README.md")
+    );
+
+    // whoami
+    assert_eq!(
+        t.api("GET", "/whoami", &[], "").await.json()["who"],
+        "agent:grok"
+    );
+
+    // audit captured reads and writes
+    let rows =
+        t.st.store
+            .audit_rows(&t.org_id, Some("agent:grok"), None, 100)
+            .await
+            .unwrap();
+    assert!(rows.iter().any(|r| r.action == "put") && rows.iter().any(|r| r.action == "read"));
+}
+
+#[tokio::test]
+async fn path_rules_and_limits() {
+    let t = setup(1000).await;
+    for bad in [
+        "/fs/.pas/agents.md",
+        "/fs/people/.hidden.md",
+        "/fs/People/Mom.md",
+        "/fs/notes.json",
+        "/fs/a/b/c/d/e/f/g/h/i.md",
+    ] {
+        let r = t.api("PUT", bad, &[], "x").await;
+        assert_eq!(r.status, 422, "{bad}: {}", r.body);
+    }
+    assert_eq!(t.api("GET", "/fs/.pas/", &[], "").await.status, 422);
+    let big = "x".repeat(256 * 1024 + 1);
+    assert_eq!(t.api("PUT", "/fs/big.md", &[], big).await.status, 413);
+    assert_eq!(t.api("PUT", "/fs/nul.md", &[], "a\0b").await.status, 422);
+    assert_eq!(
+        t.api("GET", "/changes?since=deadbeef", &[], "")
+            .await
+            .status,
+        409
+    );
+    assert_eq!(
+        t.api("GET", "/changes?since=not-hex", &[], "").await.status,
+        409
+    );
+}
+
+#[tokio::test]
+async fn idempotency_and_rate_limit() {
+    let t = setup(3).await;
+    let before = t.mem.commit_count(1);
+    let r1 = t
+        .api("PUT", "/fs/a.md", &[("idempotency-key", "k1")], "one\n")
+        .await;
+    let r2 = t
+        .api("PUT", "/fs/a.md", &[("idempotency-key", "k1")], "one\n")
+        .await;
+    assert_eq!(r1.status, 201);
+    assert_eq!(r2.status, 201, "replay returns the original status");
+    assert_eq!(r1.json()["cursor"], r2.json()["cursor"]);
+    assert_eq!(t.mem.commit_count(1), before + 1);
+    assert_eq!(
+        t.api("PUT", "/fs/b.md", &[("idempotency-key", "k1")], "x\n")
+            .await
+            .status,
+        422
+    );
+
+    assert_eq!(t.api("PUT", "/fs/b.md", &[], "two\n").await.status, 201);
+    assert_eq!(t.api("PUT", "/fs/c.md", &[], "three\n").await.status, 201);
+    let r = t.api("PUT", "/fs/d.md", &[], "four\n").await;
+    assert_eq!(r.status, 429);
+    assert!(!r.header("retry-after").is_empty());
+}
+
+#[tokio::test]
+async fn auth_failures_and_revocation() {
+    let t = setup(1000).await;
+    assert_eq!(t.req("GET", "/fs/", &[], "").await.status, 401);
+    let r = t.req("GET", "/fs/", &[("accept", "text/html")], "").await;
+    assert_eq!(r.status, 303);
+    assert_eq!(r.header("location"), "/login");
+    assert_eq!(
+        t.req(
+            "GET",
+            "/fs/",
+            &[("authorization", "Bearer pas_nope_nope")],
+            ""
+        )
+        .await
+        .status,
+        401
+    );
+    assert_eq!(
+        t.req(
+            "GET",
+            "/fs/",
+            &[("authorization", "Bearer github_pat_x")],
+            ""
+        )
+        .await
+        .status,
+        401
+    );
+
+    let agent =
+        t.st.store
+            .agent_by_name(&t.org_id, "grok")
+            .await
+            .unwrap()
+            .unwrap();
+    t.st.store.revoke_agent(&agent.id).await.unwrap();
+    assert_eq!(t.api("GET", "/fs/", &[], "").await.status, 403);
+}
+
+#[tokio::test]
+async fn browser_login_csrf_and_edit_form() {
+    let t = setup(1000).await;
+    let form = [("content-type", "application/x-www-form-urlencoded")];
+
+    let r = t
+        .req(
+            "POST",
+            "/login",
+            &form,
+            "username=grok%40dev&password=wrong",
+        )
+        .await;
+    assert_eq!(r.status, 401);
+    assert!(r.body.contains("Wrong username"));
+
+    let r = t
+        .req(
+            "POST",
+            "/login",
+            &form,
+            "username=grok%40dev&password=correct+horse+battery+staple",
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let set = r.header("set-cookie");
+    assert!(
+        set.contains("HttpOnly") && set.contains("SameSite=Strict"),
+        "{set}"
+    );
+    let cookie = r.cookie();
+
+    let r = t
+        .req(
+            "GET",
+            "/fs/",
+            &[("cookie", &cookie), ("accept", "text/html")],
+            "",
+        )
+        .await;
+    assert_eq!(r.status, 200);
+    assert!(r.body.contains("Index of /"));
+    // A browser can ask for raw JSON.
+    let r = t
+        .req(
+            "GET",
+            "/fs/README.md?format=json",
+            &[("cookie", &cookie), ("accept", "text/html")],
+            "",
+        )
+        .await;
+    assert!(r.json()["content"].as_str().unwrap().contains("README"));
+
+    let r = t
+        .req("GET", "/edit/people/new.md", &[("cookie", &cookie)], "")
+        .await;
+    assert_eq!(r.status, 200);
+    let csrf = csrf_from(&r.body);
+
+    let mut h = vec![("cookie", cookie.as_str())];
+    h.extend_from_slice(&form);
+    // no CSRF → refused
+    let r = t
+        .req("POST", "/fs/people/new.md", &h, "_method=PUT&content=hi")
+        .await;
+    assert_eq!(r.status, 403);
+    // with CSRF → saved, redirect to the file
+    let r = t
+        .req(
+            "POST",
+            "/fs/people/new.md",
+            &h,
+            format!("_method=PUT&content=hello%0A&if_match=&csrf={csrf}"),
+        )
+        .await;
+    assert_eq!(r.status, 303, "{}", r.body);
+    assert_eq!(r.header("location"), "/fs/people/new.md");
+    // a stale edit form gets the current text back to redo
+    let r = t
+        .req(
+            "POST",
+            "/fs/people/new.md",
+            &h,
+            format!("_method=PUT&content=other&if_match=stale&csrf={csrf}"),
+        )
+        .await;
+    assert_eq!(r.status, 412);
+    assert!(r.body.contains("Someone changed this file") && r.body.contains("hello"));
+    // cookie + PUT without X-CSRF → refused
+    let r = t
+        .req("PUT", "/fs/people/new.md", &[("cookie", &cookie)], "x")
+        .await;
+    assert_eq!(r.status, 403);
+
+    // throttling after repeated failures
+    for _ in 0..5 {
+        t.req("POST", "/login", &form, "username=grok%40dev&password=bad")
+            .await;
+    }
+    let r = t
+        .req(
+            "POST",
+            "/login",
+            &form,
+            "username=grok%40dev&password=correct+horse+battery+staple",
+        )
+        .await;
+    assert!(r.body.contains("Too many failed sign-ins"));
+}
+
+#[tokio::test]
+async fn totp_login() {
+    let t = setup(1000).await;
+    let secret = pas::crypto::totp::new_secret();
+    let enc = pas::crypto::encrypt(&[9u8; 32], &secret);
+    let hash = pas::crypto::hash_password("pw-for-instinct-0123456789");
+    t.st.store
+        .create_agent(&t.org_id, "instinct", Some(&hash), Some(&enc))
+        .await
+        .unwrap();
+    let form = [("content-type", "application/x-www-form-urlencoded")];
+
+    let r = t
+        .req(
+            "POST",
+            "/login",
+            &form,
+            "username=instinct%40dev&password=pw-for-instinct-0123456789",
+        )
+        .await;
+    assert_eq!(r.status, 401, "TOTP required");
+    let code = totp_rs::TOTP::new(
+        totp_rs::Algorithm::SHA1,
+        6,
+        1,
+        30,
+        secret,
+        Some("PAS".into()),
+        "instinct@dev".into(),
+    )
+    .unwrap()
+    .generate_current()
+    .unwrap();
+    let r = t
+        .req(
+            "POST",
+            "/login",
+            &form,
+            format!("username=instinct%40dev&password=pw-for-instinct-0123456789&totp={code}"),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
+#[tokio::test]
+async fn device_code_flow() {
+    let t = setup(1000).await;
+    let r = t
+        .req(
+            "POST",
+            "/device",
+            &[("content-type", "application/json")],
+            r#"{"org":"dev","agent":"openclaw"}"#,
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    let device_code = j["device_code"].as_str().unwrap().to_owned();
+    let user_code = j["user_code"].as_str().unwrap().to_owned();
+    let poll = format!(r#"{{"device_code":"{device_code}"}}"#);
+
+    let r = t
+        .req(
+            "POST",
+            "/device/token",
+            &[("content-type", "application/json")],
+            poll.clone(),
+        )
+        .await;
+    assert_eq!(r.status, 428);
+    let r = t
+        .req(
+            "POST",
+            "/device/token",
+            &[("content-type", "application/json")],
+            poll.clone(),
+        )
+        .await;
+    assert_eq!(r.status, 429, "polling faster than the interval");
+
+    // admin approves
+    let admin = t.admin_cookie().await;
+    let page = t
+        .req(
+            "GET",
+            "/device/approve",
+            &[("cookie", &admin), ("accept", "text/html")],
+            "",
+        )
+        .await;
+    assert!(page.body.contains(&user_code));
+    let csrf = csrf_from(&page.body);
+    let r = t
+        .req(
+            "POST",
+            "/device/approve",
+            &[
+                ("cookie", &admin),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!("csrf={csrf}&user_code={user_code}&action=approve"),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // the store says the last poll was just now; pretend 5 s passed
+    sqlx::query("update device_codes set last_poll = last_poll - 10")
+        .execute(&t.st.store.pool)
+        .await
+        .unwrap();
+    let r = t
+        .req(
+            "POST",
+            "/device/token",
+            &[("content-type", "application/json")],
+            poll.clone(),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let token = r.json()["token"].as_str().unwrap().to_owned();
+    assert!(token.starts_with("pdt_"));
+    assert_eq!(
+        t.req(
+            "POST",
+            "/device/token",
+            &[("content-type", "application/json")],
+            poll
+        )
+        .await
+        .status,
+        410,
+        "one-time"
+    );
+
+    let auth = format!("Bearer {token}");
+    let h = [("authorization", auth.as_str())];
+    assert_eq!(t.req("GET", "/fs/README.md", &h, "").await.status, 200);
+    assert_eq!(
+        t.req("PUT", "/fs/notes/from-openclaw.md", &h, "hi\n")
+            .await
+            .status,
+        201
+    );
+    assert_eq!(
+        t.req("PUT", "/fs/notes/from-openclaw.md", &h, "overwrite\n")
+            .await
+            .status,
+        403,
+        "create only"
+    );
+    assert_eq!(
+        t.req("DELETE", "/fs/notes/from-openclaw.md", &h, "")
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        t.req("POST", "/fs/notes/from-openclaw.md?mv=notes/x.md", &h, "")
+            .await
+            .status,
+        403
+    );
+}
+
+#[tokio::test]
+async fn admin_pages_and_agent_creation() {
+    let t = setup(1000).await;
+    let admin = t.admin_cookie().await;
+    let home = t.req("GET", "/", &[("cookie", &admin)], "").await;
+    assert!(home.body.contains("Memory of Dev Owner"), "{}", home.body);
+
+    let page = t.req("GET", "/agents", &[("cookie", &admin)], "").await;
+    let csrf = csrf_from(&page.body);
+    let r = t
+        .req(
+            "POST",
+            "/agents",
+            &[
+                ("cookie", &admin),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!("csrf={csrf}&name=muse&totp=on"),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("muse@dev") && r.body.contains("otpauth://totp/"));
+
+    // agents can't use admin pages
+    let auth = format!("Bearer {}", t.key);
+    assert_eq!(
+        t.req("GET", "/agents", &[("authorization", &auth)], "")
+            .await
+            .status,
+        403
+    );
+
+    // L0 paste: preview, then commit as an agent
+    let paste = t.req("GET", "/paste", &[("cookie", &admin)], "").await;
+    let csrf = csrf_from(&paste.body);
+    let agent =
+        t.st.store
+            .agent_by_name(&t.org_id, "grok")
+            .await
+            .unwrap()
+            .unwrap();
+    let text = urlencoding::encode("=== people/dad.md\n# Dad\n- Golf on Sundays\n").into_owned();
+    let form = [
+        ("cookie", admin.as_str()),
+        ("content-type", "application/x-www-form-urlencoded"),
+    ];
+    let r = t
+        .req(
+            "POST",
+            "/paste",
+            &form,
+            format!("csrf={csrf}&step=preview&agent={}&text={text}", agent.id),
+        )
+        .await;
+    assert!(r.body.contains("+- Golf on Sundays"), "{}", r.body);
+    let r = t
+        .req(
+            "POST",
+            "/paste",
+            &form,
+            format!("csrf={csrf}&step=commit&agent={}&text={text}", agent.id),
+        )
+        .await;
+    assert!(r.body.contains("committed as grok"), "{}", r.body);
+    assert!(
+        t.api("GET", "/fs/people/dad.md", &[], "")
+            .await
+            .body
+            .contains("Golf")
+    );
+
+    // L0 bundle
+    let r = t
+        .req(
+            "POST",
+            "/bundle",
+            &form,
+            format!(
+                "csrf={csrf}&agent={}&limit=8000&file=people/dad.md",
+                agent.id
+            ),
+        )
+        .await;
+    assert!(
+        r.body.contains("=== people/dad.md") && r.body.contains("Remember all of this"),
+        "{}",
+        r.body
+    );
+
+    let r = t.req("GET", "/audit", &[("cookie", &admin)], "").await;
+    assert!(r.body.contains("paste"));
+}
+
+/// 8 agents × 25 read-modify-write appends to 5 shared files, using If-Match and retrying
+/// on 412 until accepted. Nothing may be lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_writers_lose_nothing() {
+    let t = Arc::new(setup(100_000).await);
+    for f in 0..5 {
+        assert_eq!(
+            t.api(
+                "PUT",
+                &format!("/fs/shared/f{f}.md"),
+                &[],
+                format!("# f{f}\n")
+            )
+            .await
+            .status,
+            201
+        );
+    }
+    let before = t.mem.commit_count(1);
+    let mut tasks = Vec::new();
+    for a in 0..8 {
+        let t = t.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut retries = 0;
+            for i in 0..25 {
+                let path = format!("/fs/shared/f{}.md", (a + i) % 5);
+                loop {
+                    let r = t.api("GET", &path, &[], "").await;
+                    assert_eq!(r.status, 200);
+                    let etag = r.header("etag");
+                    let new = format!("{}- agent {a} line {i}\n", r.body);
+                    let w = t.api("PUT", &path, &[("if-match", &etag)], new).await;
+                    match w.status.as_u16() {
+                        200 => break,
+                        412 => retries += 1,
+                        s => panic!("unexpected {s}: {}", w.body),
+                    }
+                }
+            }
+            retries
+        }));
+    }
+    let mut total_retries = 0;
+    for task in tasks {
+        total_retries += task.await.unwrap();
+    }
+    let mut lines = 0;
+    for f in 0..5 {
+        let body = t
+            .api("GET", &format!("/fs/shared/f{f}.md"), &[], "")
+            .await
+            .body;
+        for a in 0..8 {
+            for i in 0..25 {
+                if (a + i) % 5 == f {
+                    assert!(
+                        body.contains(&format!("- agent {a} line {i}\n")),
+                        "lost agent {a} line {i} in f{f}"
+                    );
+                }
+            }
+        }
+        lines += body.lines().count() - 1;
+    }
+    let commits = t.mem.commit_count(1) - before;
+    println!("lines={lines} commits={commits} retries(412)={total_retries}");
+    assert_eq!(lines, 200);
+    assert_eq!(commits, 200);
+}
+
+#[tokio::test]
+async fn database_backup() {
+    let t = setup(10).await;
+    let dir = std::env::temp_dir().join(format!("pas-backup-{}", pas::crypto::random_token(6)));
+    let path = t.st.store.backup(dir.to_str().unwrap(), 14).await.unwrap();
+    assert!(std::fs::metadata(&path).unwrap().len() > 0);
+}

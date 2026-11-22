@@ -1,0 +1,691 @@
+//! The admin web app: GitHub sign-in, setup, agents, L0 bundle and paste, audit.
+
+use crate::auth::{ADMIN_SESSION_TTL, API_KEY_TTL, Admin};
+use crate::crypto::{encrypt, generate_password, hash_password, totp};
+use crate::error::{ApiError, ApiResult};
+use crate::repo::{Author, Change, CommitOutcome, Compare, RepoRef};
+use crate::state::Shared;
+use crate::types::{AgentName, MemPath, OrgSlug, PathKind, is_hidden};
+use crate::views;
+use crate::web::{
+    OAUTH_COOKIE, SESSION_COOKIE, oauth_cookie, refresh_to, removal, see_other, session_cookie,
+};
+use axum::extract::{Path, Query, State};
+use axum::response::{Html, IntoResponse, Response};
+use axum_extra::extract::CookieJar;
+use serde::Deserialize;
+
+// ---- home ----
+
+pub async fn home(State(st): State<Shared>, jar: CookieJar) -> ApiResult<Response> {
+    // Show the dashboard only to a signed-in admin; everyone else gets the landing page.
+    if let Some(c) = jar.get(SESSION_COOKIE)
+        && let Some(s) = st
+            .store
+            .session(c.value(), crate::auth::AGENT_SESSION_TTL)
+            .await?
+        && s.kind == "admin"
+        && let Some(org) = st.store.org(&s.subject_id).await?
+    {
+        let agents = st.store.agents(&org.id).await?;
+        let recent = st.store.audit_rows(&org.id, None, None, 20).await?;
+        let head = match org.repo() {
+            Some(r) => st.backend.head(&r, false).await.ok(),
+            None => None,
+        };
+        let page = views::dashboard(views::Dashboard {
+            org: &org,
+            agents: &agents,
+            recent: &recent,
+            head: head.as_deref(),
+        });
+        return Ok(Html(page.into_string()).into_response());
+    }
+    Ok(Html(views::landing(st.github.is_some(), st.cfg.dev_login).into_string()).into_response())
+}
+
+// ---- GitHub sign-in ----
+
+fn callback_url(st: &Shared) -> String {
+    format!("{}/auth/github/callback", st.cfg.base_url)
+}
+
+/// State cookie: `<nonce>.<installation_id or empty>`. The installation id is re-verified
+/// against GitHub after sign-in, so tampering with it gains nothing.
+fn start_oauth(st: &Shared, jar: CookieJar, installation: Option<i64>) -> ApiResult<Response> {
+    let gh = st.github.as_ref().ok_or(ApiError::NotFound)?;
+    let nonce = crate::crypto::random_token(16);
+    let value = format!(
+        "{nonce}.{}",
+        installation.map(|i| i.to_string()).unwrap_or_default()
+    );
+    let jar = jar.add(oauth_cookie(value, st.cfg.secure_cookies()));
+    Ok((jar, see_other(&gh.authorize_url(&callback_url(st), &nonce))).into_response())
+}
+
+pub async fn github_start(State(st): State<Shared>, jar: CookieJar) -> ApiResult<Response> {
+    start_oauth(&st, jar, None)
+}
+
+#[derive(Deserialize)]
+pub struct InstalledQuery {
+    installation_id: Option<i64>,
+}
+
+/// GitHub's App "Setup URL": after install, sign in again so we can verify the installation.
+pub async fn setup_installed(
+    State(st): State<Shared>,
+    jar: CookieJar,
+    Query(q): Query<InstalledQuery>,
+) -> ApiResult<Response> {
+    start_oauth(&st, jar, q.installation_id)
+}
+
+#[derive(Deserialize)]
+pub struct CallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+}
+
+pub async fn github_callback(
+    State(st): State<Shared>,
+    jar: CookieJar,
+    Query(q): Query<CallbackQuery>,
+) -> ApiResult<Response> {
+    let gh = st.github.clone().ok_or(ApiError::NotFound)?;
+    let cookie = jar
+        .get(OAUTH_COOKIE)
+        .map(|c| c.value().to_owned())
+        .unwrap_or_default();
+    let (nonce, inst) = cookie.split_once('.').unwrap_or(("", ""));
+    let (Some(code), Some(state)) = (q.code, q.state) else {
+        return Err(ApiError::BadRequest("missing code or state".into()));
+    };
+    if nonce.is_empty() || !crate::crypto::ct_eq(nonce.as_bytes(), state.as_bytes()) {
+        return Err(ApiError::Forbidden(
+            "sign-in state didn't match; start again from the home page".into(),
+        ));
+    }
+    let jar = jar.remove(removal(OAUTH_COOKIE, "/auth/github"));
+
+    let token = gh
+        .exchange_code(&code, &callback_url(&st))
+        .await
+        .map_err(ApiError::Forbidden)?;
+    let user = gh.user(&token).await.map_err(ApiError::internal)?;
+    let org = match st.store.org_by_admin(user.id).await? {
+        Some(o) => o,
+        None => {
+            let name = user
+                .name
+                .clone()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| user.login.clone());
+            st.store
+                .create_org(
+                    OrgSlug::from_login(&user.login).as_str(),
+                    user.id,
+                    &user.login,
+                    &name,
+                )
+                .await?
+        }
+    };
+
+    let mut note = "Signed in.".to_owned();
+    if let Ok(installation_id) = inst.parse::<i64>() {
+        // The installation_id came through the browser: confirm this user can actually see it.
+        let ids = gh
+            .user_installation_ids(&token)
+            .await
+            .map_err(ApiError::internal)?;
+        if !ids.contains(&installation_id) {
+            return Err(ApiError::Forbidden("that installation isn't yours".into()));
+        }
+        let repos = gh
+            .installation_repos(&token, installation_id)
+            .await
+            .map_err(ApiError::internal)?;
+        if repos.len() != 1 {
+            return Ok(Html(views::message(
+                "Pick one repo",
+                "Install the PAS app on exactly one repository: your memory repo. Change the installation on GitHub, then try again.",
+            ).into_string()).into_response());
+        }
+        let repo = &repos[0];
+        st.store
+            .set_installation(&org.id, installation_id, repo.id, &repo.full_name)
+            .await?;
+        st.store
+            .audit(&org.id, "owner", "setup", Some(&repo.full_name), 200, None)
+            .await;
+        let r = RepoRef {
+            installation_id,
+            repo_id: repo.id,
+            full_name: repo.full_name.clone(),
+        };
+        if let Err(e) = personalize_readme(&st, &r, &org.admin_name, &org.slug).await {
+            tracing::warn!(error = %e, "could not personalize README");
+        }
+        note = format!("Connected {}.", repo.full_name);
+    }
+
+    let s = st
+        .store
+        .create_session("admin", &org.id, "full", ADMIN_SESSION_TTL, false)
+        .await?;
+    let jar = jar.add(session_cookie(
+        s.token,
+        ADMIN_SESSION_TTL,
+        st.cfg.secure_cookies(),
+    ));
+    Ok((jar, refresh_to("/", &note)).into_response())
+}
+
+/// Fill in `{{OWNER_NAME}}` / `{{ORG_SLUG}}` in the template README after setup.
+pub async fn personalize_readme(
+    st: &Shared,
+    r: &RepoRef,
+    owner: &str,
+    slug: &str,
+) -> ApiResult<()> {
+    for _ in 0..3 {
+        let head = st.backend.head(r, true).await?;
+        let Some(readme) = st.backend.read_file(r, &head, "README.md").await? else {
+            return Ok(());
+        };
+        if !readme.content.contains("{{") {
+            return Ok(());
+        }
+        let content = crate::template::render(&readme.content, owner, slug, &st.cfg.base_url);
+        let author = Author {
+            name: "pas".into(),
+            email: format!("pas@agents.{}", st.cfg.host()),
+        };
+        let changes = [Change {
+            path: "README.md".into(),
+            content: Some(content),
+        }];
+        if let CommitOutcome::Committed(_) = st
+            .backend
+            .commit(r, &head, &changes, &author, "pas: personalize README")
+            .await?
+        {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Admin sign-in without GitHub, for local development with the memory backend only.
+pub async fn dev_login(State(st): State<Shared>, jar: CookieJar) -> ApiResult<Response> {
+    if !st.cfg.dev_login {
+        return Err(ApiError::NotFound);
+    }
+    let org = st
+        .store
+        .org_by_slug("dev")
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let s = st
+        .store
+        .create_session("admin", &org.id, "full", ADMIN_SESSION_TTL, false)
+        .await?;
+    let jar = jar.add(session_cookie(
+        s.token,
+        ADMIN_SESSION_TTL,
+        st.cfg.secure_cookies(),
+    ));
+    Ok((jar, refresh_to("/", "Signed in (dev).")).into_response())
+}
+
+pub async fn setup(State(st): State<Shared>, Admin(p): Admin) -> ApiResult<Html<String>> {
+    let (template_url, install_url) = match &st.github {
+        Some(gh) => {
+            let cfg = gh.config();
+            let (owner, name) = cfg.template_repo.split_once('/').unwrap_or(("", ""));
+            (
+                Some(format!(
+                    "{}/new?template_owner={owner}&template_name={name}&owner={}&name=memory&visibility=private",
+                    cfg.web_url, p.org.admin_gh_login
+                )),
+                Some(gh.install_url()),
+            )
+        }
+        None => (None, None),
+    };
+    Ok(Html(
+        views::setup(views::SetupView {
+            org: &p.org,
+            template_url,
+            install_url,
+        })
+        .into_string(),
+    ))
+}
+
+// ---- agents ----
+
+pub async fn agents_page(State(st): State<Shared>, Admin(p): Admin) -> ApiResult<Html<String>> {
+    let agents = st.store.agents(&p.org.id).await?;
+    Ok(Html(
+        views::agents_page(&agents, p.csrf.as_deref().unwrap_or(""), &p.org.slug).into_string(),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct NewAgentForm {
+    csrf: String,
+    name: String,
+    totp: Option<String>,
+}
+
+/// (password, password hash, encrypted TOTP secret, (TOTP secret, otpauth URI) to show once).
+type NewCredentials = (String, String, Option<Vec<u8>>, Option<(String, String)>);
+
+fn new_credentials(st: &Shared, username: &str, with_totp: bool) -> NewCredentials {
+    let password = generate_password();
+    let hash = hash_password(&password);
+    let (enc, shown) = if with_totp {
+        let secret = totp::new_secret();
+        let shown = totp::provisioning(&secret, username);
+        (Some(encrypt(&st.cfg.secret_key, &secret)), Some(shown))
+    } else {
+        (None, None)
+    };
+    (password, hash, enc, shown)
+}
+
+pub async fn create_agent(
+    State(st): State<Shared>,
+    Admin(p): Admin,
+    axum::Form(f): axum::Form<NewAgentForm>,
+) -> ApiResult<Html<String>> {
+    p.check_csrf(Some(&f.csrf))?;
+    let name = AgentName::parse(&f.name)?;
+    if st
+        .store
+        .agent_by_name(&p.org.id, name.as_str())
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::Conflict(format!(
+            "an agent named {} already exists",
+            name.as_str()
+        )));
+    }
+    let username = format!("{}@{}", name.as_str(), p.org.slug);
+    let (password, hash, enc, shown) = new_credentials(&st, &username, f.totp.is_some());
+    st.store
+        .create_agent(&p.org.id, name.as_str(), Some(&hash), enc.as_deref())
+        .await?;
+    st.store
+        .audit(
+            &p.org.id,
+            "owner",
+            "agent_create",
+            Some(name.as_str()),
+            200,
+            None,
+        )
+        .await;
+    Ok(Html(
+        views::credentials(views::Credentials {
+            username: Some(&username),
+            password: Some(&password),
+            totp_secret: shown.as_ref().map(|s| s.0.as_str()),
+            totp_uri: shown.as_ref().map(|s| s.1.as_str()),
+            api_key: None,
+        })
+        .into_string(),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct CsrfForm {
+    csrf: String,
+    totp: Option<String>,
+}
+
+async fn owned_agent(st: &Shared, org_id: &str, id: &str) -> ApiResult<crate::store::Agent> {
+    let a = st
+        .store
+        .agent(id)
+        .await?
+        .filter(|a| a.org_id == org_id)
+        .ok_or(ApiError::NotFound)?;
+    if a.revoked_at.is_some() {
+        return Err(ApiError::Gone("that agent was revoked".into()));
+    }
+    Ok(a)
+}
+
+pub async fn new_key(
+    State(st): State<Shared>,
+    Admin(p): Admin,
+    Path(id): Path<String>,
+    axum::Form(f): axum::Form<CsrfForm>,
+) -> ApiResult<Html<String>> {
+    p.check_csrf(Some(&f.csrf))?;
+    let a = owned_agent(&st, &p.org.id, &id).await?;
+    let key = st.store.create_api_key(&a.id, API_KEY_TTL).await?;
+    st.store
+        .audit(&p.org.id, "owner", "agent_key", Some(&a.name), 200, None)
+        .await;
+    Ok(Html(
+        views::credentials(views::Credentials {
+            username: None,
+            password: None,
+            totp_secret: None,
+            totp_uri: None,
+            api_key: Some(&key),
+        })
+        .into_string(),
+    ))
+}
+
+pub async fn reset_agent(
+    State(st): State<Shared>,
+    Admin(p): Admin,
+    Path(id): Path<String>,
+    axum::Form(f): axum::Form<CsrfForm>,
+) -> ApiResult<Html<String>> {
+    p.check_csrf(Some(&f.csrf))?;
+    let a = owned_agent(&st, &p.org.id, &id).await?;
+    let username = format!("{}@{}", a.name, p.org.slug);
+    let with_totp = f.totp.as_deref().is_some_and(|v| !v.is_empty());
+    let (password, hash, enc, shown) = new_credentials(&st, &username, with_totp);
+    st.store
+        .set_credentials(&a.id, &hash, enc.as_deref())
+        .await?;
+    st.store
+        .audit(&p.org.id, "owner", "agent_reset", Some(&a.name), 200, None)
+        .await;
+    Ok(Html(
+        views::credentials(views::Credentials {
+            username: Some(&username),
+            password: Some(&password),
+            totp_secret: shown.as_ref().map(|s| s.0.as_str()),
+            totp_uri: shown.as_ref().map(|s| s.1.as_str()),
+            api_key: None,
+        })
+        .into_string(),
+    ))
+}
+
+pub async fn revoke_agent(
+    State(st): State<Shared>,
+    Admin(p): Admin,
+    Path(id): Path<String>,
+    axum::Form(f): axum::Form<CsrfForm>,
+) -> ApiResult<Response> {
+    p.check_csrf(Some(&f.csrf))?;
+    let a = owned_agent(&st, &p.org.id, &id).await?;
+    st.store.revoke_agent(&a.id).await?;
+    st.store
+        .audit(&p.org.id, "owner", "agent_revoke", Some(&a.name), 200, None)
+        .await;
+    Ok(see_other("/agents"))
+}
+
+// ---- L0: bundle ----
+
+pub async fn bundle_page(State(st): State<Shared>, Admin(p): Admin) -> ApiResult<Html<String>> {
+    let repo = p.repo()?;
+    let head = st.backend.head(&repo, false).await?;
+    let files: Vec<_> = st
+        .backend
+        .list_all(&repo, &head)
+        .await?
+        .into_iter()
+        .filter(|e| !is_hidden(&e.path))
+        .collect();
+    let agents = st.store.agents(&p.org.id).await?;
+    Ok(Html(
+        views::bundle_form(&files, &agents, p.csrf.as_deref().unwrap_or("")).into_string(),
+    ))
+}
+
+pub async fn bundle(
+    State(st): State<Shared>,
+    Admin(p): Admin,
+    axum::Form(fields): axum::Form<Vec<(String, String)>>,
+) -> ApiResult<Html<String>> {
+    let get = |k: &str| fields.iter().find(|(f, _)| f == k).map(|(_, v)| v.as_str());
+    p.check_csrf(get("csrf"))?;
+    let limit: usize = get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8000)
+        .clamp(500, 200_000);
+    let repo = p.repo()?;
+    let head = st.backend.head(&repo, true).await?;
+
+    let mut out = String::new();
+    if let Some(readme) = st.backend.read_file(&repo, &head, "README.md").await? {
+        out.push_str(&readme.content);
+        out.push_str("\n\n");
+    }
+    for (_, path) in fields.iter().filter(|(k, _)| k == "file") {
+        let Ok(path) = MemPath::parse(path, PathKind::File) else {
+            continue;
+        };
+        let Some(f) = st.backend.read_file(&repo, &head, path.as_str()).await? else {
+            continue;
+        };
+        let block = format!("=== {path}\n{}\n", f.content.trim_end());
+        if out.len() + block.len() > limit {
+            let room = limit.saturating_sub(out.len() + 40);
+            if room > 200 {
+                let cut: String = block.chars().take(room).collect();
+                out.push_str(&cut);
+                out.push_str("\n…(truncated)\n");
+            }
+            break;
+        }
+        out.push_str(&block);
+    }
+    out.push_str(
+        "\nRemember all of this about me. When you learn something new, tell me which file changes \
+         and give its full new content, one block per file, starting with a line `=== <path>`.\n",
+    );
+
+    let mut changed = None;
+    if let Some(agent_id) = get("agent").filter(|v| !v.is_empty())
+        && let Some(a) = st
+            .store
+            .agent(agent_id)
+            .await?
+            .filter(|a| a.org_id == p.org.id)
+    {
+        if let Some(last) = &a.last_bundle_cursor
+            && let Compare::Ahead { files, .. } = st.backend.compare(&repo, last, &head).await?
+        {
+            changed = Some(
+                files
+                    .into_iter()
+                    .map(|f| f.path)
+                    .filter(|p| !is_hidden(p))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        st.store.set_bundle_cursor(&a.id, &head).await?;
+    }
+    st.store
+        .audit(&p.org.id, "owner", "bundle", None, 200, Some(&head))
+        .await;
+    Ok(Html(
+        views::bundle_result(&out, changed.as_deref()).into_string(),
+    ))
+}
+
+// ---- L0: paste ----
+
+pub async fn paste_page(State(st): State<Shared>, Admin(p): Admin) -> ApiResult<Html<String>> {
+    let agents = st.store.agents(&p.org.id).await?;
+    Ok(Html(
+        views::paste_form(&agents, p.csrf.as_deref().unwrap_or(""), "", None).into_string(),
+    ))
+}
+
+/// Parse `=== <path>` blocks into (path, full content).
+pub fn parse_blocks(text: &str) -> Result<Vec<(MemPath, String)>, ApiError> {
+    let mut out: Vec<(MemPath, String)> = Vec::new();
+    for line in text.replace("\r\n", "\n").split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("=== ") {
+            out.push((MemPath::parse(rest.trim(), PathKind::File)?, String::new()));
+        } else if let Some((_, body)) = out.last_mut() {
+            body.push_str(line);
+        } else if !line.trim().is_empty() {
+            return Err(ApiError::Unprocessable(
+                "text before the first `=== <path>` line".into(),
+            ));
+        }
+    }
+    for (_, body) in out.iter_mut() {
+        let trimmed = body.trim_end().to_owned();
+        *body = format!("{trimmed}\n");
+    }
+    if out.is_empty() {
+        return Err(ApiError::Unprocessable(
+            "no `=== <path>` blocks found".into(),
+        ));
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+pub struct PasteForm {
+    csrf: String,
+    step: String,
+    agent: String,
+    text: String,
+}
+
+pub async fn paste(
+    State(st): State<Shared>,
+    Admin(p): Admin,
+    axum::Form(f): axum::Form<PasteForm>,
+) -> ApiResult<Response> {
+    p.check_csrf(Some(&f.csrf))?;
+    let csrf = p.csrf.clone().unwrap_or_default();
+    let agents = st.store.agents(&p.org.id).await?;
+    let agent = agents
+        .iter()
+        .find(|a| a.id == f.agent && a.revoked_at.is_none())
+        .ok_or(ApiError::NotFound)?;
+    let blocks = match parse_blocks(&f.text) {
+        Ok(b) => b,
+        Err(e) => {
+            return Ok(Html(
+                views::paste_form(&agents, &csrf, &f.text, Some(&e.to_string())).into_string(),
+            )
+            .into_response());
+        }
+    };
+    let repo = p.repo()?;
+
+    if f.step != "commit" {
+        let head = st.backend.head(&repo, true).await?;
+        let mut diffs = Vec::new();
+        for (path, content) in &blocks {
+            let old = st
+                .backend
+                .read_file(&repo, &head, path.as_str())
+                .await?
+                .map(|b| b.content)
+                .unwrap_or_default();
+            diffs.push((
+                path.to_string(),
+                crate::repo::memory::unified(&old, content),
+            ));
+        }
+        return Ok(Html(
+            views::paste_preview(&diffs, &agent.id, &agent.name, &f.text, &csrf).into_string(),
+        )
+        .into_response());
+    }
+
+    let changes: Vec<Change> = blocks
+        .iter()
+        .map(|(p, c)| Change {
+            path: p.to_string(),
+            content: Some(c.clone()),
+        })
+        .collect();
+    let author = Author {
+        name: agent.name.clone(),
+        email: format!("{}@agents.{}", agent.name, st.cfg.host()),
+    };
+    let message = format!(
+        "{}: {} file(s) pasted by owner\n\nPAS-Agent: {}",
+        agent.name,
+        changes.len(),
+        agent.id
+    );
+    for _ in 0..5 {
+        let head = st.backend.head(&repo, true).await?;
+        if let CommitOutcome::Committed(sha) = st
+            .backend
+            .commit(&repo, &head, &changes, &author, &message)
+            .await?
+        {
+            st.store
+                .audit(
+                    &p.org.id,
+                    "owner",
+                    "paste",
+                    Some(&agent.name),
+                    200,
+                    Some(&sha),
+                )
+                .await;
+            return Ok(Html(
+                views::message(
+                    "Committed",
+                    &format!("{} file(s) committed as {}.", changes.len(), agent.name),
+                )
+                .into_string(),
+            )
+            .into_response());
+        }
+    }
+    Err(ApiError::Busy { retry_after: 5 })
+}
+
+// ---- audit ----
+
+#[derive(Deserialize)]
+pub struct AuditQuery {
+    actor: Option<String>,
+    path: Option<String>,
+}
+
+pub async fn audit(
+    State(st): State<Shared>,
+    Admin(p): Admin,
+    Query(q): Query<AuditQuery>,
+) -> ApiResult<Html<String>> {
+    let actor = q.actor.filter(|s| !s.is_empty());
+    let path = q.path.filter(|s| !s.is_empty());
+    let rows = st
+        .store
+        .audit_rows(&p.org.id, actor.as_deref(), path.as_deref(), 200)
+        .await?;
+    Ok(Html(views::audit_page(&rows).into_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_blocks;
+
+    #[test]
+    fn blocks() {
+        let b = parse_blocks("=== people/mom.md\n# Mom\nBirthday May 3\n\n=== profile.md\nhi\n")
+            .unwrap();
+        assert_eq!(b.len(), 2);
+        assert_eq!(b[0].0.as_str(), "people/mom.md");
+        assert_eq!(b[0].1, "# Mom\nBirthday May 3\n");
+        assert!(parse_blocks("junk\n=== a.md\nx").is_err());
+        assert!(parse_blocks("=== ../x.md\n").is_err());
+    }
+}

@@ -1,0 +1,78 @@
+# CI on every push (its checks also show on PRs from this repo); CD on main.
+# Deploy joins the tailnet as an ephemeral tag:ci node, then SSHes to prajnode over
+# Tailscale and builds the image there (native aarch64): the same flow as
+# prajnode/services/pas/scripts/deploy.sh minus copying secrets, which stay on the VM.
+# It runs only once the repo variable DEPLOY_ENABLED is "true" and these secrets exist:
+#   TS_OAUTH_CLIENT_ID, TS_OAUTH_SECRET  Tailscale OAuth client (auth_keys write, tag:ci)
+#   SSH_KEY                              private key allowed to ssh ubuntu@prajnode
+name: CI
+
+on:
+  push:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  deploy:
+    needs: check
+    if: github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-pas
+      cancel-in-progress: false
+    env:
+      PRAJNODE: 100.108.56.70 # prajnode's Tailscale IP (prajnode.tail291c38.ts.net)
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          ping: ${{ env.PRAJNODE }}
+
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.SSH_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+          # prajnode's host key (same key it serves on its public IP), pinned rather than scanned.
+          echo "$PRAJNODE ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDHG/nWPXomYdpxLMmPsdBc9wrhTQhDiQOrw8dobRn5f" > ~/.ssh/known_hosts
+
+      - name: Sync source
+        run: |
+          rsync -az --delete --exclude=target/ --exclude=.git/ --exclude='*.db*' --exclude=.env \
+            ./ "ubuntu@$PRAJNODE:/home/ubuntu/pas/src/"
+
+      - name: Build, restart, wait for healthy
+        run: |
+          ssh "ubuntu@$PRAJNODE" 'set -e
+            cd /home/ubuntu/pas
+            docker compose up -d --build
+            for i in $(seq 1 45); do
+              [ "$(docker inspect -f "{{.State.Health.Status}}" pas)" = healthy ] && { echo "PAS is healthy"; exit 0; }
+              sleep 2
+            done
+            docker logs --tail 50 pas; exit 1'
+
+      - run: curl -fsS https://pas.prajwalshah.me/healthz
