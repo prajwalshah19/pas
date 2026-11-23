@@ -23,6 +23,7 @@ struct Resp {
     status: StatusCode,
     headers: axum::http::HeaderMap,
     body: String,
+    bytes: Vec<u8>,
 }
 
 impl Resp {
@@ -80,7 +81,7 @@ impl T {
         method: &str,
         uri: &str,
         headers: &[(&str, &str)],
-        body: impl Into<String>,
+        body: impl Into<Body>,
     ) -> Resp {
         let mut b = Request::builder().method(method).uri(uri);
         for (k, v) in headers {
@@ -89,24 +90,24 @@ impl T {
         let resp = self
             .app
             .clone()
-            .oneshot(b.body(Body::from(body.into())).unwrap())
+            .oneshot(b.body(body.into()).unwrap())
             .await
             .unwrap();
         let status = resp.status();
         let headers = resp.headers().clone();
-        let body = String::from_utf8(
-            resp.into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .to_vec(),
-        )
-        .unwrap();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        let body = String::from_utf8_lossy(&bytes).into_owned();
         Resp {
             status,
             headers,
             body,
+            bytes,
         }
     }
 
@@ -115,7 +116,7 @@ impl T {
         method: &str,
         uri: &str,
         extra: &[(&str, &str)],
-        body: impl Into<String>,
+        body: impl Into<Body>,
     ) -> Resp {
         let auth = format!("Bearer {}", self.key);
         let mut h = vec![("authorization", auth.as_str())];
@@ -295,16 +296,19 @@ async fn path_rules_and_limits() {
         "/fs/.pas/agents.md",
         "/fs/people/.hidden.md",
         "/fs/People/Mom.md",
-        "/fs/notes.json",
+        "/fs/notes",
         "/fs/a/b/c/d/e/f/g/h/i.md",
     ] {
         let r = t.api("PUT", bad, &[], "x").await;
         assert_eq!(r.status, 422, "{bad}: {}", r.body);
     }
     assert_eq!(t.api("GET", "/fs/.pas/", &[], "").await.status, 422);
-    let big = "x".repeat(256 * 1024 + 1);
+    let big = "x".repeat(1024 * 1024 + 1);
     assert_eq!(t.api("PUT", "/fs/big.md", &[], big).await.status, 413);
-    assert_eq!(t.api("PUT", "/fs/nul.md", &[], "a\0b").await.status, 422);
+    let big_bin = vec![0u8; 10 * 1024 * 1024 + 1];
+    assert_eq!(t.api("PUT", "/fs/big.bin", &[], big_bin).await.status, 413);
+    // Any type with an extension is fine now.
+    assert_eq!(t.api("PUT", "/fs/notes.json", &[], "{}").await.status, 201);
     assert_eq!(
         t.api("GET", "/changes?since=deadbeef", &[], "")
             .await
@@ -828,4 +832,339 @@ async fn database_backup() {
     let dir = std::env::temp_dir().join(format!("pas-backup-{}", pas::crypto::random_token(6)));
     let path = t.st.store.backup(dir.to_str().unwrap(), 14).await.unwrap();
     assert!(std::fs::metadata(&path).unwrap().len() > 0);
+}
+
+/// Bytes that are not text: a PDF header, NUL bytes, and invalid UTF-8.
+fn fake_pdf() -> Vec<u8> {
+    let mut b = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    b.extend([0u8, 159, 146, 150, 0, 255, 254]);
+    b.extend(b"<script>alert(1)</script>");
+    b
+}
+
+#[tokio::test]
+async fn binaries_are_stored_untouched_and_only_downloaded() {
+    let t = setup(1000).await;
+    let c0 = t.api("GET", "/fs/", &[], "").await.header("x-cursor");
+    let pdf = fake_pdf();
+    let r = t
+        .api("PUT", "/fs/sources/drive/doc.pdf", &[], pdf.clone())
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(r.json()["binary"], true);
+    assert_eq!(r.json()["sha"], pas::repo::git_blob_sha(&pdf).as_str());
+
+    // Raw bytes back, as a download, never sniffed or rendered.
+    for accept in ["*/*", "text/html"] {
+        let r = t
+            .api(
+                "GET",
+                "/fs/sources/drive/doc.pdf?raw=1",
+                &[("accept", accept)],
+                "",
+            )
+            .await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.bytes, pdf, "bytes must round-trip exactly");
+        assert_eq!(r.header("content-type"), "application/octet-stream");
+        assert_eq!(
+            r.header("content-disposition"),
+            "attachment; filename=\"doc.pdf\""
+        );
+        assert_eq!(r.header("x-content-type-options"), "nosniff");
+    }
+    let r = t.api("GET", "/fs/sources/drive/doc.pdf", &[], "").await;
+    assert_eq!(r.bytes, pdf);
+    assert!(r.header("content-disposition").starts_with("attachment"));
+    // In a browser: a page that links to the file, never the file inline.
+    let r = t
+        .api(
+            "GET",
+            "/fs/sources/drive/doc.pdf",
+            &[("accept", "text/html")],
+            "",
+        )
+        .await;
+    assert!(
+        r.body.contains("Download the original") && !r.body.contains("alert(1)"),
+        "{}",
+        r.body
+    );
+    assert!(
+        r.header("content-security-policy")
+            .contains("default-src 'none'")
+    );
+    let j = t
+        .api("GET", "/fs/sources/drive/doc.pdf?format=json", &[], "")
+        .await
+        .json();
+    assert_eq!(j["binary"], true);
+    assert_eq!(j["text_copy"], "/fs/sources/drive/doc.pdf.md");
+    // Binaries can't be edited in the browser form.
+    assert_eq!(
+        t.api("GET", "/edit/sources/drive/doc.pdf", &[], "")
+            .await
+            .status,
+        403
+    );
+
+    // /changes marks binaries.
+    let r = t.api("GET", &format!("/changes?since={c0}"), &[], "").await;
+    assert!(
+        r.body.contains("A sources/drive/doc.pdf (binary)"),
+        "{}",
+        r.body
+    );
+    let r = t
+        .api("GET", &format!("/changes?since={c0}&format=diff"), &[], "")
+        .await;
+    assert!(
+        r.body.contains("A sources/drive/doc.pdf (binary)") && !r.body.contains("PDF-1.7"),
+        "{}",
+        r.body
+    );
+    let j = t
+        .api("GET", &format!("/changes?since={c0}&format=json"), &[], "")
+        .await
+        .json();
+    assert_eq!(j["changes"][0]["binary"], true);
+
+    // Text files are always plain text, even .html.
+    t.api(
+        "PUT",
+        "/fs/notes/page.html",
+        &[],
+        "<script>alert(1)</script>",
+    )
+    .await;
+    let r = t.api("GET", "/fs/notes/page.html", &[], "").await;
+    assert_eq!(r.header("content-type"), "text/plain; charset=utf-8");
+    assert_eq!(r.header("x-content-type-options"), "nosniff");
+}
+
+#[tokio::test]
+async fn credentials_are_refused() {
+    let t = setup(1000).await;
+    let token = format!("ghp_{}", "A".repeat(36));
+    let r = t
+        .api(
+            "PUT",
+            "/fs/accounts/github.md",
+            &[],
+            format!("# GitHub\ntoken {token}\n"),
+        )
+        .await;
+    assert_eq!(r.status, 422);
+    assert_eq!(r.json()["error"]["code"], "secret_detected");
+    assert!(
+        !r.body.contains(&token),
+        "the error must not echo the secret"
+    );
+    let r = t
+        .api(
+            "PUT",
+            "/fs/accounts/bank.md",
+            &[],
+            "Chase\npassword: hunter2hunter2\n",
+        )
+        .await;
+    assert_eq!(r.json()["error"]["code"], "secret_detected");
+    let r = t
+        .api(
+            "PUT",
+            "/fs/accounts/bank.md",
+            &[],
+            "Chase\npassword: [redacted: Chase login — in your vault]\n",
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let r = t
+        .api(
+            "PUT",
+            "/fs/money/card.md",
+            &[],
+            "Visa 4111 1111 1111 1111\n",
+        )
+        .await;
+    assert_eq!(r.json()["error"]["code"], "secret_detected");
+}
+
+#[tokio::test]
+async fn batch_writes_are_one_atomic_commit() {
+    use base64::Engine;
+    let t = setup(1000).await;
+    let before = t.mem.commit_count(1);
+    let pdf = fake_pdf();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&pdf);
+    let body = serde_json::json!({
+        "message": "import career",
+        "writes": [
+            { "path": "sources/drive/career/resume.tex", "content": "\\documentclass{article}\n" },
+            { "path": "sources/drive/career/transcript.pdf", "content_base64": b64 },
+            { "path": "sources/drive/career/transcript.pdf.md", "content": "---\nid: x\nstatus: current\n---\nGPA 3.9\n" },
+            { "path": "sources/drive/MANIFEST.md", "content": "| PAS path | original |\n" },
+        ],
+    });
+    let r = t
+        .api(
+            "POST",
+            "/batch",
+            &[
+                ("content-type", "application/json"),
+                ("idempotency-key", "b1"),
+            ],
+            body.to_string(),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        t.mem.commit_count(1),
+        before + 1,
+        "one commit for the whole batch"
+    );
+    assert_eq!(r.json()["written"].as_array().unwrap().len(), 4);
+    let r2 = t
+        .api(
+            "POST",
+            "/batch",
+            &[
+                ("content-type", "application/json"),
+                ("idempotency-key", "b1"),
+            ],
+            body.to_string(),
+        )
+        .await;
+    assert_eq!(r2.json()["cursor"], r.json()["cursor"], "idempotent replay");
+    assert_eq!(t.mem.commit_count(1), before + 1);
+    assert_eq!(
+        t.api(
+            "GET",
+            "/fs/sources/drive/career/transcript.pdf?raw=1",
+            &[],
+            ""
+        )
+        .await
+        .bytes,
+        pdf
+    );
+
+    // A stale if_match anywhere → 412 with the conflicts, and nothing is written.
+    let body = serde_json::json!({ "writes": [
+        { "path": "sources/drive/career/new.md", "content": "new\n" },
+        { "path": "sources/drive/career/resume.tex", "content": "changed\n", "if_match": "stale" },
+    ]});
+    let r = t.api("POST", "/batch", &[], body.to_string()).await;
+    assert_eq!(r.status, 412, "{}", r.body);
+    assert_eq!(
+        r.json()["error"]["conflicts"][0]["path"],
+        "sources/drive/career/resume.tex"
+    );
+    assert_eq!(
+        t.api("GET", "/fs/sources/drive/career/new.md", &[], "")
+            .await
+            .status,
+        404
+    );
+
+    // Secrets and duplicates are refused before anything is written.
+    let token = format!("sk-ant-{}", "x".repeat(30));
+    let body =
+        serde_json::json!({ "writes": [{ "path": "a.md", "content": format!("key {token}") }] });
+    assert_eq!(
+        t.api("POST", "/batch", &[], body.to_string()).await.status,
+        422
+    );
+    let body = serde_json::json!({ "writes": [{ "path": "a.md", "content": "1" }, { "path": "a.md", "content": "2" }] });
+    assert_eq!(
+        t.api("POST", "/batch", &[], body.to_string()).await.status,
+        422
+    );
+    let body = serde_json::json!({ "deletes": [{ "path": "sources/drive/MANIFEST.md" }] });
+    assert_eq!(
+        t.api("POST", "/batch", &[], body.to_string()).await.status,
+        200
+    );
+    assert_eq!(
+        t.api("GET", "/fs/sources/drive/MANIFEST.md", &[], "")
+            .await
+            .status,
+        404
+    );
+}
+
+#[tokio::test]
+async fn prompts_credentials_page_and_readme_upgrade() {
+    let t = setup(1000).await;
+    // Prompts are public plain text with no secrets.
+    let r = t
+        .req("GET", "/prompts/onboard?org=dev&agent=muse", &[], "")
+        .await;
+    assert_eq!(r.status, 200);
+    assert!(
+        r.body.contains("muse@dev") && r.body.contains("http://localhost:8080/fs/README.md"),
+        "{}",
+        r.body
+    );
+    let r = t
+        .req(
+            "GET",
+            "/prompts/import?source=my%20Google%20Drive%20folder&origin=google-drive",
+            &[],
+            "",
+        )
+        .await;
+    assert!(
+        r.body.contains("Import my Google Drive folder")
+            && r.body.contains("sources/google-drive/MANIFEST.md")
+    );
+
+    // The credentials page shows the onboarding prompt.
+    let admin = t.admin_cookie().await;
+    let csrf = csrf_from(
+        &t.req("GET", "/agents", &[("cookie", &admin)], "")
+            .await
+            .body,
+    );
+    let form = [
+        ("cookie", admin.as_str()),
+        ("content-type", "application/x-www-form-urlencoded"),
+    ];
+    let r = t
+        .req("POST", "/agents", &form, format!("csrf={csrf}&name=muse"))
+        .await;
+    assert!(
+        r.body
+            .contains("/prompts/onboard?org=dev&amp;agent=muse&amp;signin=vault"),
+        "{}",
+        r.body
+    );
+
+    // Import context page.
+    let r = t
+        .req("GET", "/import?source=my+Drive", &[("cookie", &admin)], "")
+        .await;
+    assert!(
+        r.body
+            .contains("/prompts/import?source=my%20Drive&amp;origin=my-drive"),
+        "{}",
+        r.body
+    );
+
+    // README upgrade: one pas commit, then a no-op.
+    let before = t.mem.commit_count(1);
+    let r = t
+        .req("POST", "/setup/readme", &form, format!("csrf={csrf}"))
+        .await;
+    assert!(
+        r.body.contains("README updated") || r.body.contains("README is current"),
+        "{}",
+        r.body
+    );
+    let readme = t.api("GET", "/fs/README.md", &[], "").await.body;
+    assert!(readme.contains("INDEX.md") && readme.contains("sources/<origin>"));
+    let r = t
+        .req("POST", "/setup/readme", &form, format!("csrf={csrf}"))
+        .await;
+    assert!(r.body.contains("README is current"), "{}", r.body);
+    assert!(t.mem.commit_count(1) <= before + 1);
 }

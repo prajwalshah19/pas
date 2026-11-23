@@ -14,10 +14,36 @@ pub struct RepoRef {
     pub full_name: String,
 }
 
+/// A file's bytes, stored and returned untouched. PAS never opens, parses, renders, or
+/// executes them; `text()` only checks whether they're plain UTF-8 text.
 #[derive(Debug, Clone)]
 pub struct FileBlob {
     pub sha: String,
-    pub content: String,
+    pub bytes: Vec<u8>,
+}
+
+impl FileBlob {
+    /// The content as text, if it is valid UTF-8 without NUL bytes.
+    pub fn text(&self) -> Option<&str> {
+        as_text(&self.bytes)
+    }
+}
+
+/// `Some(text)` for valid UTF-8 without NUL bytes; `None` means binary.
+pub fn as_text(bytes: &[u8]) -> Option<&str> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()
+}
+
+/// Git's blob id (`sha1("blob <len>\0" + bytes)`), used as a file's ETag by every backend.
+pub fn git_blob_sha(bytes: &[u8]) -> String {
+    use sha1::{Digest, Sha1};
+    let mut h = Sha1::new();
+    h.update(format!("blob {}\0", bytes.len()).as_bytes());
+    h.update(bytes);
+    hex::encode(h.finalize())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +89,8 @@ pub struct ChangedFile {
     pub sha: Option<String>,
     /// Unified diff hunks, when available.
     pub patch: Option<String>,
+    /// A binary file: no diff, only the status.
+    pub binary: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -87,7 +115,7 @@ pub enum Compare {
 #[derive(Debug, Clone)]
 pub struct Change {
     pub path: String,
-    pub content: Option<String>,
+    pub content: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -147,8 +175,6 @@ pub trait RepoBackend: Send + Sync {
         author: &Author,
         message: &str,
     ) -> RepoResult<CommitOutcome>;
-    /// The blob id the backend would give `content` (used as the file's ETag).
-    fn blob_sha(&self, content: &str) -> String;
     /// Forget cached state for a repo (on a `push` webhook).
     fn invalidate(&self, _repo_id: i64) {}
     /// Unix time of the last successful backend call, for `/healthz`.

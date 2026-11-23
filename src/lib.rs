@@ -9,7 +9,9 @@ pub mod crypto;
 pub mod error;
 pub mod fs;
 pub mod login;
+pub mod prompts;
 pub mod repo;
+pub mod secrets;
 pub mod state;
 pub mod store;
 pub mod template;
@@ -20,10 +22,12 @@ pub mod webhooks;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderValue, header};
 use axum::routing::{get, post};
 use serde_json::json;
 use state::Shared;
 use std::time::Duration;
+use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
@@ -43,7 +47,12 @@ async fn healthz(State(st): State<Shared>) -> axum::Json<serde_json::Value> {
 }
 
 pub fn router(st: Shared) -> Router {
-    let fs_routes = get(fs::get).put(fs::put).delete(fs::delete).post(fs::post);
+    // Writes may carry binaries up to MAX_BINARY_BYTES; everything else keeps a small limit.
+    let fs_routes = get(fs::get)
+        .put(fs::put)
+        .delete(fs::delete)
+        .post(fs::post)
+        .layer(DefaultBodyLimit::max(types::MAX_BINARY_BYTES + 64 * 1024));
     Router::new()
         .route("/", get(admin::home))
         .route("/healthz", get(healthz))
@@ -52,8 +61,14 @@ pub fn router(st: Shared) -> Router {
         .route("/fs/", get(fs::get))
         .route("/fs/{*path}", fs_routes)
         .route("/edit/{*path}", get(fs::edit))
+        .route(
+            "/batch",
+            post(fs::batch).layer(DefaultBodyLimit::max(fs::BATCH_MAX_BYTES * 4 / 3 + 1024 * 1024)),
+        )
         .route("/changes", get(changes::changes))
         .route("/whoami", get(login::whoami))
+        .route("/prompts/onboard", get(prompts::onboard_route))
+        .route("/prompts/import", get(prompts::import_route))
         .route("/login", get(login::login_form).post(login::login))
         .route("/logout", post(login::logout))
         .route("/device", post(login::device_start))
@@ -68,6 +83,8 @@ pub fn router(st: Shared) -> Router {
         .route("/auth/dev", get(admin::dev_login))
         .route("/setup", get(admin::setup))
         .route("/setup/installed", get(admin::setup_installed))
+        .route("/setup/readme", post(admin::upgrade_readme))
+        .route("/import", get(admin::import_page))
         .route("/agents", get(admin::agents_page).post(admin::create_agent))
         .route("/agents/{id}/key", post(admin::new_key))
         .route("/agents/{id}/reset", post(admin::reset_agent))
@@ -77,9 +94,25 @@ pub fn router(st: Shared) -> Router {
         .route("/audit", get(admin::audit))
         .route("/webhooks/github", post(webhooks::github))
         .layer(DefaultBodyLimit::max(300 * 1024))
+        // Nothing PAS serves is ever sniffed or rendered as something else, framed, or
+        // allowed to run script; pages are plain HTML with inline styles only.
+        .layer(SetResponseHeaderLayer::overriding(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+            ),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        ))
         .layer(TimeoutLayer::with_status_code(
             axum::http::StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(30),
+            Duration::from_secs(90),
         ))
         .layer(TraceLayer::new_for_http())
         .with_state(st)

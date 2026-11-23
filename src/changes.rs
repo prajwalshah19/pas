@@ -54,6 +54,7 @@ pub async fn changes(
                         .into_iter()
                         .map(|e| ChangedFile {
                             status: ChangeStatus::Added,
+                            binary: !crate::types::is_text_path(&e.path),
                             path: e.path,
                             from: None,
                             sha: Some(e.sha),
@@ -111,6 +112,7 @@ fn render(
                 "from": f.from,
                 "sha": f.sha,
                 "patch": if diff { f.patch.clone() } else { None },
+                "binary": f.binary,
             })).collect::<Vec<_>>(),
             "commits": commits.iter().map(|c| json!({ "sha": c.sha, "author": c.author, "message": c.message.lines().next().unwrap_or("") })).collect::<Vec<_>>(),
             "first_sync": first_sync,
@@ -120,6 +122,17 @@ fn render(
     }
     let mut out = String::new();
     for f in files {
+        // Binaries never get a diff: just their status, marked as binary.
+        let tag = if f.binary { " (binary)" } else { "" };
+        if f.binary {
+            match (&f.status, &f.from) {
+                (ChangeStatus::Renamed, Some(from)) => {
+                    out.push_str(&format!("R {from} -> {}{tag}\n", f.path))
+                }
+                _ => out.push_str(&format!("{} {}{tag}\n", f.status.letter(), f.path)),
+            }
+            continue;
+        }
         if diff && !first_sync {
             match &f.patch {
                 Some(p) => {

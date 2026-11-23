@@ -47,7 +47,7 @@ impl GitHub {
             .map_err(|e| format!("GitHub App private key: {e}"))?;
         let http = reqwest::Client::builder()
             .user_agent("pas-relay")
-            .timeout(std::time::Duration::from_secs(20))
+            .timeout(std::time::Duration::from_secs(60))
             .build()
             .map_err(|e| e.to_string())?;
         Ok(GitHub {
@@ -225,12 +225,11 @@ impl GitHub {
         }
     }
 
-    fn decode_content(v: &Value) -> RepoResult<String> {
+    fn decode_content(v: &Value) -> RepoResult<Vec<u8>> {
         let raw = v["content"].as_str().unwrap_or("").replace('\n', "");
-        let bytes = base64::engine::general_purpose::STANDARD
+        base64::engine::general_purpose::STANDARD
             .decode(raw)
-            .map_err(other)?;
-        String::from_utf8(bytes).map_err(|_| other("file is not UTF-8"))
+            .map_err(other)
     }
 
     fn tree_entries(v: &Value) -> Vec<Entry> {
@@ -420,7 +419,7 @@ impl RepoBackend for GitHub {
             return Ok(None);
         }
         let blob_sha = v["sha"].as_str().unwrap_or("").to_owned();
-        let content = if v["encoding"] == "base64" {
+        let bytes = if v["encoding"] == "base64" {
             Self::decode_content(&v)?
         } else {
             // Files over 1 MB come back without content; fetch the blob instead.
@@ -432,7 +431,7 @@ impl RepoBackend for GitHub {
         };
         Ok(Some(FileBlob {
             sha: blob_sha,
-            content,
+            bytes,
         }))
     }
 
@@ -535,6 +534,7 @@ impl RepoBackend for GitHub {
                         from: None,
                         sha: Some(s.to_string()),
                         patch: None,
+                        binary: !crate::types::is_text_path(p),
                     }),
                     Some(o) if o != s => files.push(ChangedFile {
                         status: ChangeStatus::Modified,
@@ -542,6 +542,7 @@ impl RepoBackend for GitHub {
                         from: None,
                         sha: Some(s.to_string()),
                         patch: None,
+                        binary: !crate::types::is_text_path(p),
                     }),
                     _ => {}
                 }
@@ -554,6 +555,7 @@ impl RepoBackend for GitHub {
                         from: None,
                         sha: None,
                         patch: None,
+                        binary: !crate::types::is_text_path(p),
                     });
                 }
             }
@@ -569,16 +571,21 @@ impl RepoBackend for GitHub {
                     Some("renamed") => ChangeStatus::Renamed,
                     _ => ChangeStatus::Modified,
                 };
+                let path = f["filename"].as_str().unwrap_or("").to_owned();
+                let patch = f["patch"].as_str().map(str::to_owned);
+                // GitHub sends no patch for binaries (and for very large text diffs).
+                let binary = patch.is_none() && !crate::types::is_text_path(&path);
                 ChangedFile {
                     status,
-                    path: f["filename"].as_str().unwrap_or("").to_owned(),
+                    path,
                     from: f["previous_filename"].as_str().map(str::to_owned),
                     sha: if status == ChangeStatus::Deleted {
                         None
                     } else {
                         f["sha"].as_str().map(str::to_owned)
                     },
-                    patch: f["patch"].as_str().map(str::to_owned),
+                    patch,
+                    binary,
                 }
             })
             .collect();
@@ -602,17 +609,46 @@ impl RepoBackend for GitHub {
             .as_str()
             .ok_or_else(|| other("commit without tree"))?;
 
-        let entries: Vec<Value> = changes
-            .iter()
-            .map(|c| match &c.content {
-                Some(content) => {
-                    json!({ "path": c.path, "mode": "100644", "type": "blob", "content": content })
-                }
+        let mut entries: Vec<Value> = Vec::with_capacity(changes.len());
+        for c in changes {
+            entries.push(match &c.content {
                 None => {
                     json!({ "path": c.path, "mode": "100644", "type": "blob", "sha": Value::Null })
                 }
-            })
-            .collect();
+                // Text goes inline in the tree; anything else is uploaded as a base64 blob,
+                // byte for byte.
+                Some(bytes) => match as_text(bytes) {
+                    Some(text) => {
+                        json!({ "path": c.path, "mode": "100644", "type": "blob", "content": text })
+                    }
+                    None => {
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                        let sha = match self
+                            .call(
+                                r,
+                                Method::POST,
+                                &format!("/repos/{repo}/git/blobs"),
+                                Some(json!({ "content": b64, "encoding": "base64" })),
+                            )
+                            .await?
+                        {
+                            Some((s, v)) if s.is_success() => v["sha"]
+                                .as_str()
+                                .ok_or_else(|| other("blob without sha"))?
+                                .to_owned(),
+                            Some((s, v)) => {
+                                return Err(other(format!(
+                                    "create blob: HTTP {s}: {}",
+                                    v["message"]
+                                )));
+                            }
+                            None => return Err(RepoError::NoAccess),
+                        };
+                        json!({ "path": c.path, "mode": "100644", "type": "blob", "sha": sha })
+                    }
+                },
+            });
+        }
         let tree = match self
             .call(
                 r,
@@ -681,14 +717,6 @@ impl RepoBackend for GitHub {
             Some((s, v)) => Err(other(format!("update ref: HTTP {s}: {}", v["message"]))),
             None => Err(RepoError::NoAccess),
         }
-    }
-
-    fn blob_sha(&self, content: &str) -> String {
-        use sha1::{Digest, Sha1};
-        let mut h = Sha1::new();
-        h.update(format!("blob {}\0", content.len()).as_bytes());
-        h.update(content.as_bytes());
-        hex::encode(h.finalize())
     }
 
     fn invalidate(&self, repo_id: i64) {

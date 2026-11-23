@@ -16,7 +16,7 @@ path = "src/main.rs"
 axum = { version = "0.8", features = ["macros"] }
 axum-extra = { version = "0.10", features = ["cookie"] }
 tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.6", features = ["trace", "limit", "timeout"] }
+tower-http = { version = "0.6", features = ["trace", "limit", "timeout", "set-header"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
@@ -42,6 +42,7 @@ similar = "2"
 time = "0.3"
 sha1 = "0.10"
 serde_urlencoded = "0.7"
+regex = "1"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

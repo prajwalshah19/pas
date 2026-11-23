@@ -30,7 +30,7 @@ pub fn page(title: &str, body: Markup) -> Markup {
 fn admin_nav() -> Markup {
     html! {
         nav { a href="/" { "Home" } " · " a href="/agents" { "Agents" } " · " a href="/device/approve" { "Device codes" } " · "
-              a href="/bundle" { "Copy for an agent" } " · " a href="/paste" { "Paste updates" } " · " a href="/audit" { "Audit" } " · "
+              a href="/import" { "Import context" } " · " a href="/bundle" { "Copy for an agent" } " · " a href="/paste" { "Paste updates" } " · " a href="/audit" { "Audit" } " · "
               a href="/fs/" { "Files" } " · "
               form method="post" action="/logout" style="display:inline" { button { "Sign out" } } }
         hr;
@@ -80,6 +80,21 @@ pub fn file_view(path: &str, content: &str, sha: &str, cursor: &str) -> Markup {
             p { a href={ "/fs/" (parent_dir(path)) } { "← folder" } " · " a href={ "/edit/" (path) } { "Edit" } }
             h1 { (path) }
             pre { (content) }
+            p { "sha: " code { (sha) } " · cursor: " code { (cursor) } }
+        },
+    )
+}
+
+/// A binary file: never shown inline. Only metadata and a download link.
+pub fn binary_view(path: &str, size: usize, sha: &str, cursor: &str) -> Markup {
+    page(
+        path,
+        html! {
+            p { a href={ "/fs/" (parent_dir(path)) } { "← folder" } }
+            h1 { (path) }
+            p { "Binary file, " (size) " bytes. PAS stores it untouched and never opens or displays it." }
+            p { a href={ "/fs/" (path) "?raw=1" } { "Download the original" } " · "
+                a href={ "/fs/" (path) ".md" } { "Text copy (" (path) ".md)" } }
             p { "sha: " code { (sha) } " · cursor: " code { (cursor) } }
         },
     )
@@ -229,6 +244,7 @@ pub fn fmt_time(t: i64) -> String {
 
 pub struct SetupView<'a> {
     pub org: &'a Org,
+    pub csrf: &'a str,
     pub template_url: Option<String>,
     pub install_url: Option<String>,
 }
@@ -249,6 +265,38 @@ pub fn setup(v: SetupView) -> Markup {
             @match &v.org.repo_full_name {
                 Some(r) => p class="ok" { "Connected: " code { (r) } },
                 None => p class="note" { "Not connected yet." },
+            }
+            @if v.org.repo_full_name.is_some() {
+                h2 { "README" }
+                p { "Replace your repo's README.md with the latest PAS template (v" (crate::prompts::VERSION) "). It's one commit by " code { "pas" } "; git keeps the old version." }
+                form method="post" action="/setup/readme" {
+                    input type="hidden" name="csrf" value=(v.csrf);
+                    button { "Update README.md to the latest template" }
+                }
+            }
+        },
+    )
+}
+
+pub fn import_page(source: Option<&str>, result: Option<(&str, &str)>) -> Markup {
+    page(
+        "Import context",
+        html! {
+            (admin_nav())
+            h1 { "Import context" }
+            p { "Bring context from anywhere (a Drive folder, Notion, an export, another agent's memory) into PAS as originals, with text copies, a manifest, and hubs. The agent doing the import needs access to the source." }
+            form method="get" action="/import" {
+                p { label { "What to import " input name="source" size="60" value=(source.unwrap_or("")) placeholder="my Google Drive folder \"Instinct\", including nested folders" required; } }
+                p { label { "Short name for it (optional) " input name="origin" placeholder="google-drive"; } }
+                p { button { "Build import prompt" } }
+            }
+            @if let Some((line, prompt)) = result {
+                h2 { "Send this to the agent" }
+                pre { "Follow the instructions at " (line) }
+                details {
+                    summary { "Full import prompt" }
+                    textarea rows="40" readonly { (prompt) }
+                }
             }
         },
     )
@@ -297,6 +345,8 @@ pub struct Credentials<'a> {
     pub totp_secret: Option<&'a str>,
     pub totp_uri: Option<&'a str>,
     pub api_key: Option<&'a str>,
+    /// (one-line instruction, full onboarding prompt) for this agent.
+    pub prompt: Option<(&'a str, &'a str)>,
 }
 
 pub fn credentials(c: Credentials) -> Markup {
@@ -312,6 +362,15 @@ pub fn credentials(c: Credentials) -> Markup {
                 @if let Some(s) = c.totp_secret { tr { th { "TOTP secret" } td { code { (s) } } } }
                 @if let Some(u) = c.totp_uri { tr { th { "TOTP URI" } td { code { (u) } } } }
                 @if let Some(k) = c.api_key { tr { th { "API key" } td { code { (k) } } } }
+            }
+            @if let Some((line, prompt)) = c.prompt {
+                h2 { "Then give the agent this" }
+                p { "After the login is in its vault, send the agent this one line. It contains no secrets." }
+                pre { (line) }
+                details {
+                    summary { "Full onboarding prompt (same thing, if the agent can't open links)" }
+                    textarea rows="22" readonly { (prompt) }
+                }
             }
             p { a href="/agents" { "Done" } }
         },
@@ -350,7 +409,7 @@ pub fn bundle_form(files: &[Entry], agents: &[Agent], csrf: &str) -> Markup {
                 input type="hidden" name="csrf" value=(csrf);
                 p { label { "Agent " select name="agent" { option value="" { "(none)" } @for a in agents { @if a.revoked_at.is_none() { option value=(a.id) { (a.name) } } } } } }
                 p { label { "Size limit (characters) " input name="limit" value="8000"; } }
-                p { "Files (README.md is always included):" }
+                p { "Files:" }
                 @for f in files { @if f.path != "README.md" { label { input type="checkbox" name="file" value=(f.path) checked[f.path == "profile.md"]; " " (f.path) } br; } }
                 p { button { "Build bundle" } }
             }

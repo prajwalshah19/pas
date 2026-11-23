@@ -27,8 +27,13 @@ pub enum ApiError {
     TooLarge(String),
     #[error("invalid path: {0}")]
     BadPath(String),
-    #[error("only .md and .txt files are allowed")]
+    #[error("files need an extension, like .md, .tex, or .pdf")]
     BadFileType,
+    /// A write that looks like it contains a credential. Never echoes the value.
+    #[error(
+        "refused: this looks like it contains {kind} (line {line}). Credentials never go in memory; write [redacted: <what it is> — in your vault] instead"
+    )]
+    SecretDetected { kind: String, line: usize },
     #[error("{0}")]
     Unprocessable(String),
     #[error("{0}")]
@@ -62,6 +67,7 @@ impl ApiError {
             TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
             BadPath(_) => (StatusCode::UNPROCESSABLE_ENTITY, "bad_path"),
             BadFileType => (StatusCode::UNPROCESSABLE_ENTITY, "bad_file_type"),
+            SecretDetected { .. } => (StatusCode::UNPROCESSABLE_ENTITY, "secret_detected"),
             Unprocessable(_) => (StatusCode::UNPROCESSABLE_ENTITY, "unprocessable"),
             BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
             RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
@@ -72,6 +78,10 @@ impl ApiError {
             SetupIncomplete => (StatusCode::CONFLICT, "setup_incomplete"),
             Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
+    }
+
+    pub fn status(&self) -> StatusCode {
+        self.status_and_code().0
     }
 
     pub fn internal(e: impl std::fmt::Display) -> Self {

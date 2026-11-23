@@ -6,8 +6,24 @@ use std::fmt;
 
 pub const MAX_DEPTH: usize = 8;
 pub const MAX_SEGMENT: usize = 100;
-pub const MAX_FILE_BYTES: usize = 256 * 1024;
-pub const MAX_REPO_BYTES: u64 = 50 * 1024 * 1024;
+/// Text files (UTF-8, no NUL bytes).
+pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
+/// Any other file, stored byte for byte and never opened.
+pub const MAX_BINARY_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_REPO_BYTES: u64 = 500 * 1024 * 1024;
+
+/// Extensions served and diffed as text. Everything else is treated as binary in `/changes`
+/// when GitHub sends no diff. Text files are always served as `text/plain`, never rendered.
+const TEXT_EXTENSIONS: &[&str] = &[
+    "md", "markdown", "txt", "text", "tex", "bib", "cls", "sty", "csv", "tsv", "json", "jsonl",
+    "yaml", "yml", "toml", "ini", "xml", "html", "htm", "org", "rst", "adoc", "log", "ics", "vcf",
+    "eml", "srt", "vtt", "sql", "py", "js", "ts", "rs", "go", "sh", "rb", "java", "c", "h", "css",
+];
+
+pub fn is_text_path(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| TEXT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathKind {
@@ -17,7 +33,8 @@ pub enum PathKind {
 
 /// A path inside the memory tree: lowercase `[a-z0-9._-]` segments (plus the names
 /// `README.md` and `AGENTS.md`), no leading dot
-/// (so `.pas/` and dotfiles are unreachable), at most 8 levels. Files end in `.md` or `.txt`.
+/// (so `.pas/` and dotfiles are unreachable), at most 8 levels. Files need an extension
+/// (any type is allowed: `.md`, `.tex`, `.pdf`, …).
 /// The root directory is the empty path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MemPath(String);
@@ -44,8 +61,11 @@ impl MemPath {
                 )));
             }
         }
-        if kind == PathKind::File && !(p.ends_with(".md") || p.ends_with(".txt")) {
-            return Err(ApiError::BadFileType);
+        if kind == PathKind::File {
+            let name = parts.last().copied().unwrap_or("");
+            if !name[1..].contains('.') || name.ends_with('.') {
+                return Err(ApiError::BadFileType);
+            }
         }
         Ok(MemPath(p.to_owned()))
     }
@@ -68,7 +88,7 @@ impl MemPath {
 }
 
 /// Conventional entry-point names agents look for, allowed despite the lowercase rule.
-const UPPERCASE_NAMES: &[&str] = &["README.md", "AGENTS.md"];
+const UPPERCASE_NAMES: &[&str] = &["README.md", "AGENTS.md", "INDEX.md", "MANIFEST.md"];
 
 fn segment_ok(s: &str) -> bool {
     if UPPERCASE_NAMES.contains(&s) {
@@ -183,7 +203,8 @@ mod tests {
             "people/.hidden.md",
             "../etc/passwd.md",
             "People/Mom.md",
-            "people/mom.json",
+            "people/mom",
+            "people/mom.",
             "a b.md",
             "a/b/c/d/e/f/g/h/i.md",
             "",
@@ -195,6 +216,27 @@ mod tests {
             );
         }
         assert!(MemPath::parse("a/b/c/d/e/f/g/h.md", PathKind::File).is_ok());
+        for any_type in [
+            "career/resume.tex",
+            "career/resume.pdf",
+            "tracker.csv",
+            "a.b.c.json",
+            "sources/drive/INDEX.md",
+            "sources/drive/MANIFEST.md",
+        ] {
+            assert!(
+                MemPath::parse(any_type, PathKind::File).is_ok(),
+                "should accept {any_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_paths() {
+        assert!(is_text_path("resume.tex") && is_text_path("a/b.CSV") && is_text_path("x.md"));
+        assert!(
+            !is_text_path("resume.pdf") && !is_text_path("photo.jpg") && !is_text_path("noext")
+        );
     }
 
     #[test]

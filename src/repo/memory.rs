@@ -8,7 +8,7 @@ use std::sync::Mutex;
 #[derive(Clone)]
 struct Commit {
     sha: String,
-    tree: BTreeMap<String, String>,
+    tree: BTreeMap<String, Vec<u8>>,
     author: String,
     message: String,
 }
@@ -18,19 +18,12 @@ pub struct MemoryBackend {
     repos: Mutex<HashMap<i64, Vec<Commit>>>,
 }
 
-fn blob_sha(content: &str) -> String {
-    hex::encode(crate::crypto::sha256(
-        format!("blob {}\0{content}", content.len()).as_bytes(),
-    ))[..40]
-        .to_owned()
-}
-
-fn commit_sha(parent: &str, tree: &BTreeMap<String, String>, message: &str) -> String {
+fn commit_sha(parent: &str, tree: &BTreeMap<String, Vec<u8>>, message: &str) -> String {
     let mut s = format!("{parent}\n{message}\n");
     for (p, c) in tree {
         s.push_str(p);
         s.push('\0');
-        s.push_str(&blob_sha(c));
+        s.push_str(&git_blob_sha(c));
         s.push('\n');
     }
     s.push_str(&crate::crypto::random_token(8));
@@ -44,9 +37,9 @@ impl MemoryBackend {
 
     /// Create a repo with an initial commit of `files`.
     pub fn seed(&self, repo_id: i64, files: &[(&str, &str)]) {
-        let tree: BTreeMap<String, String> = files
+        let tree: BTreeMap<String, Vec<u8>> = files
             .iter()
-            .map(|(p, c)| (p.to_string(), c.to_string()))
+            .map(|(p, c)| (p.to_string(), c.as_bytes().to_vec()))
             .collect();
         let sha = commit_sha("", &tree, "initial");
         self.repos.lock().unwrap().insert(
@@ -87,6 +80,29 @@ fn find<'a>(commits: &'a [Commit], sha: &str) -> RepoResult<&'a Commit> {
         .ok_or_else(|| RepoError::Other(format!("unknown commit {sha}")))
 }
 
+/// A changed file, with a diff only when both sides are text.
+fn changed(
+    status: ChangeStatus,
+    path: &str,
+    old: Option<&[u8]>,
+    new: Option<&[u8]>,
+) -> ChangedFile {
+    let old_t = old.map(as_text).unwrap_or(Some(""));
+    let new_t = new.map(as_text).unwrap_or(Some(""));
+    let (patch, binary) = match (old_t, new_t) {
+        (Some(o), Some(n)) => (Some(unified(o, n)), false),
+        _ => (None, true),
+    };
+    ChangedFile {
+        status,
+        path: path.to_owned(),
+        from: None,
+        sha: new.map(git_blob_sha),
+        patch,
+        binary,
+    }
+}
+
 #[async_trait]
 impl RepoBackend for MemoryBackend {
     async fn head(&self, r: &RepoRef, _fresh: bool) -> RepoResult<String> {
@@ -95,9 +111,9 @@ impl RepoBackend for MemoryBackend {
 
     async fn read_file(&self, r: &RepoRef, sha: &str, path: &str) -> RepoResult<Option<FileBlob>> {
         self.with_repo(r, |c| {
-            Ok(find(c, sha)?.tree.get(path).map(|content| FileBlob {
-                sha: blob_sha(content),
-                content: content.clone(),
+            Ok(find(c, sha)?.tree.get(path).map(|bytes| FileBlob {
+                sha: git_blob_sha(bytes),
+                bytes: bytes.clone(),
             }))
         })
     }
@@ -120,16 +136,13 @@ impl RepoBackend for MemoryBackend {
                     None => (rest.to_owned(), EntryKind::File),
                 };
                 let full = format!("{prefix}{name}");
+                let is_file = kind == EntryKind::File;
                 out.entry(name.clone()).or_insert(Entry {
                     path: full,
                     name,
-                    size: if kind == EntryKind::File {
-                        content.len() as u64
-                    } else {
-                        0
-                    },
-                    sha: if kind == EntryKind::File {
-                        blob_sha(content)
+                    size: if is_file { content.len() as u64 } else { 0 },
+                    sha: if is_file {
+                        git_blob_sha(content)
                     } else {
                         String::new()
                     },
@@ -153,7 +166,7 @@ impl RepoBackend for MemoryBackend {
                     name: p.rsplit('/').next().unwrap_or(p).to_owned(),
                     kind: EntryKind::File,
                     size: content.len() as u64,
-                    sha: blob_sha(content),
+                    sha: git_blob_sha(content),
                 })
                 .collect())
         })
@@ -175,32 +188,16 @@ impl RepoBackend for MemoryBackend {
             let mut files = Vec::new();
             for (p, new) in b {
                 match a.get(p) {
-                    None => files.push(ChangedFile {
-                        status: ChangeStatus::Added,
-                        path: p.clone(),
-                        from: None,
-                        sha: Some(blob_sha(new)),
-                        patch: Some(unified("", new)),
-                    }),
-                    Some(old) if old != new => files.push(ChangedFile {
-                        status: ChangeStatus::Modified,
-                        path: p.clone(),
-                        from: None,
-                        sha: Some(blob_sha(new)),
-                        patch: Some(unified(old, new)),
-                    }),
+                    None => files.push(changed(ChangeStatus::Added, p, None, Some(new))),
+                    Some(old) if old != new => {
+                        files.push(changed(ChangeStatus::Modified, p, Some(old), Some(new)))
+                    }
                     _ => {}
                 }
             }
             for (p, old) in a {
                 if !b.contains_key(p) {
-                    files.push(ChangedFile {
-                        status: ChangeStatus::Deleted,
-                        path: p.clone(),
-                        from: None,
-                        sha: None,
-                        patch: Some(unified(old, "")),
-                    });
+                    files.push(changed(ChangeStatus::Deleted, p, Some(old), None));
                 }
             }
             let commits = c[bi + 1..=hi]
@@ -248,10 +245,6 @@ impl RepoBackend for MemoryBackend {
             });
             Ok(CommitOutcome::Committed(sha))
         })
-    }
-
-    fn blob_sha(&self, content: &str) -> String {
-        blob_sha(content)
     }
 
     fn last_ok(&self) -> i64 {

@@ -1,16 +1,25 @@
 //! The filesystem API: `ls`, `cat`, write, `rm`, `mv` over HTTP, plus the browser edit form.
+//!
+//! Any file type is accepted. Bytes are stored and returned untouched: PAS never opens,
+//! parses, renders, or executes them. Binaries are only ever served as downloads
+//! (`application/octet-stream`, `Content-Disposition: attachment`, `nosniff`); text is
+//! always served as plain text, never as HTML.
 
 use crate::auth::{Principal, Who};
 use crate::error::{ApiError, ApiResult};
-use crate::repo::{Change, CommitOutcome, Entry, EntryKind, RepoRef};
+use crate::repo::{
+    Change, CommitOutcome, Entry, EntryKind, FileBlob, RepoRef, as_text, git_blob_sha,
+};
 use crate::state::{Shared, cache_put};
-use crate::types::{MAX_FILE_BYTES, MAX_REPO_BYTES, MemPath, PathKind, Scope, is_hidden};
+use crate::types::{
+    MAX_BINARY_BYTES, MAX_REPO_BYTES, MAX_TEXT_BYTES, MemPath, PathKind, Scope, is_hidden,
+};
 use crate::views;
 use crate::web::{Fmt, header_str, if_match, negotiate, see_other, text, with_cursor};
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,6 +29,8 @@ use std::time::Duration;
 pub struct FsQuery {
     pub format: Option<String>,
     pub mv: Option<String>,
+    /// `?raw=1`: the file's exact bytes (always a download for binaries).
+    pub raw: Option<String>,
 }
 
 /// The raw path after `/fs/` or `/edit/`, percent-decoded.
@@ -39,6 +50,29 @@ fn visible(entries: Vec<Entry>) -> Vec<Entry> {
         .collect()
 }
 
+/// The exact bytes as a download. Never rendered by a browser, whatever the file contains.
+fn download(path: &MemPath, blob: FileBlob) -> Response {
+    let name = path.as_str().rsplit('/').next().unwrap_or("file");
+    let mut resp = blob.bytes.into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    resp
+}
+
+fn text_content_type(path: &MemPath) -> &'static str {
+    if path.as_str().ends_with(".md") {
+        "text/markdown; charset=utf-8"
+    } else {
+        "text/plain; charset=utf-8"
+    }
+}
+
 // ---- reads ----
 
 pub async fn get(
@@ -53,7 +87,7 @@ pub async fn get(
     let fmt = negotiate(&headers, q.format.as_deref());
     let head = st.backend.head(&repo, false).await?;
 
-    // A path without an extension (e.g. /fs/people) is a directory too.
+    // A path without an extension (e.g. /fs/people) is a directory.
     let file_path = if is_dir {
         None
     } else {
@@ -84,15 +118,37 @@ pub async fn get(
                     Some(&head),
                 )
                 .await;
-            let mut resp = match fmt {
-                Fmt::Json => Json(json!({ "path": path.as_str(), "sha": blob.sha, "content": blob.content, "cursor": head })).into_response(),
-                Fmt::Html => Html(views::file_view(path.as_str(), &blob.content, &blob.sha, &head).into_string()).into_response(),
-                Fmt::Text => {
-                    let ct = if path.as_str().ends_with(".md") { "text/markdown; charset=utf-8" } else { "text/plain; charset=utf-8" };
-                    text(blob.content, ct)
+            let sha = blob.sha.clone();
+            let wants_raw = q.raw.as_deref().is_some_and(|v| v != "0");
+            let mut resp = match (blob.text().map(str::to_owned), fmt) {
+                // Binary: metadata as JSON, a link page in a browser, otherwise the bytes as a download.
+                (None, Fmt::Json) if !wants_raw => Json(json!({
+                    "path": path.as_str(),
+                    "sha": sha,
+                    "size": blob.bytes.len(),
+                    "binary": true,
+                    "download": format!("/fs/{path}?raw=1"),
+                    "text_copy": format!("/fs/{path}.md"),
+                    "cursor": head,
+                }))
+                .into_response(),
+                (None, Fmt::Html) if !wants_raw => Html(
+                    views::binary_view(path.as_str(), blob.bytes.len(), &sha, &head).into_string(),
+                )
+                .into_response(),
+                (None, _) => download(&path, blob),
+                (Some(t), _) if wants_raw => text(t, text_content_type(&path)),
+                (Some(t), Fmt::Json) => {
+                    Json(json!({ "path": path.as_str(), "sha": sha, "content": t, "cursor": head }))
+                        .into_response()
                 }
+                (Some(t), Fmt::Html) => {
+                    Html(views::file_view(path.as_str(), &t, &sha, &head).into_string())
+                        .into_response()
+                }
+                (Some(t), Fmt::Text) => text(t, text_content_type(&path)),
             };
-            if let Ok(v) = format!("\"{}\"", blob.sha).parse() {
+            if let Ok(v) = format!("\"{sha}\"").parse() {
                 resp.headers_mut().insert(header::ETAG, v);
             }
             Ok(with_cursor(resp, &head))
@@ -150,7 +206,7 @@ pub async fn get(
 
 #[derive(Debug, Clone)]
 pub enum WriteOp {
-    Put(String),
+    Put(Vec<u8>),
     Delete,
     Move(MemPath),
 }
@@ -181,6 +237,34 @@ async fn repo_size(st: &Shared, repo: &RepoRef, head: &str) -> ApiResult<u64> {
     Ok(total)
 }
 
+/// Size limits, and the credential check for text. Binaries are never inspected.
+pub fn check_content(bytes: &[u8]) -> ApiResult<()> {
+    match as_text(bytes) {
+        Some(t) => {
+            if bytes.len() > MAX_TEXT_BYTES {
+                return Err(ApiError::TooLarge(format!(
+                    "text files are limited to {} MB; split it into several files",
+                    MAX_TEXT_BYTES / (1024 * 1024)
+                )));
+            }
+            if let Some((kind, line)) = crate::secrets::scan(t) {
+                return Err(ApiError::SecretDetected {
+                    kind: kind.into(),
+                    line,
+                });
+            }
+        }
+        None if bytes.len() > MAX_BINARY_BYTES => {
+            return Err(ApiError::TooLarge(format!(
+                "files are limited to {} MB",
+                MAX_BINARY_BYTES / (1024 * 1024)
+            )));
+        }
+        None => {}
+    }
+    Ok(())
+}
+
 /// One write: checks permissions, limits, idempotency, and `If-Match`, then commits with
 /// compare-and-swap on `main`, retrying when an unrelated write landed first.
 pub async fn write(
@@ -197,18 +281,21 @@ pub async fn write(
             "device tokens can only read and create files".into(),
         ));
     }
-    if let WriteOp::Put(content) = &op {
-        if content.len() > MAX_FILE_BYTES {
-            return Err(ApiError::TooLarge(format!(
-                "files are limited to {} KB",
-                MAX_FILE_BYTES / 1024
-            )));
-        }
-        if content.contains('\0') {
-            return Err(ApiError::Unprocessable(
-                "files must be text (no NUL bytes)".into(),
-            ));
-        }
+    if let WriteOp::Put(content) = &op
+        && let Err(e) = check_content(content)
+    {
+        let status = e.status().as_u16();
+        st.store
+            .audit(
+                &p.org.id,
+                &p.actor(),
+                "put",
+                Some(path.as_str()),
+                status,
+                None,
+            )
+            .await;
+        return Err(e);
     }
     if let WriteOp::Move(to) = &op
         && to == path
@@ -270,7 +357,7 @@ pub async fn write(
                 .await;
             return Err(ApiError::PreconditionFailed {
                 sha: current.as_ref().map(|c| c.sha.clone()),
-                content: current.map(|c| c.content),
+                content: current.as_ref().and_then(|c| c.text()).map(str::to_owned),
             });
         }
 
@@ -282,22 +369,20 @@ pub async fn write(
                     ));
                 }
                 if let Some(c) = &current
-                    && &c.content == content
+                    && &c.bytes == content
                 {
                     return Ok((
                         StatusCode::OK,
                         json!({ "path": path.as_str(), "sha": c.sha, "cursor": head, "unchanged": true }),
                     ));
                 }
-                let old = current
-                    .as_ref()
-                    .map(|c| c.content.len() as u64)
-                    .unwrap_or(0);
+                let old = current.as_ref().map(|c| c.bytes.len() as u64).unwrap_or(0);
                 if repo_size(st, &repo, &head).await? - old + content.len() as u64 > MAX_REPO_BYTES
                 {
-                    return Err(ApiError::TooLarge(
-                        "the memory is limited to 50 MB in total".into(),
-                    ));
+                    return Err(ApiError::TooLarge(format!(
+                        "the memory is limited to {} MB in total",
+                        MAX_REPO_BYTES / (1024 * 1024)
+                    )));
                 }
                 (
                     vec![Change {
@@ -337,7 +422,7 @@ pub async fn write(
                     vec![
                         Change {
                             path: to.to_string(),
-                            content: Some(cur.content.clone()),
+                            content: Some(cur.bytes.clone()),
                         },
                         Change {
                             path: path.to_string(),
@@ -365,7 +450,12 @@ pub async fn write(
                         } else {
                             StatusCode::OK
                         },
-                        json!({ "path": path.as_str(), "sha": st.backend.blob_sha(content), "cursor": sha }),
+                        json!({
+                            "path": path.as_str(),
+                            "sha": git_blob_sha(content),
+                            "binary": as_text(content).is_none(),
+                            "cursor": sha,
+                        }),
                     ),
                     WriteOp::Delete => (
                         StatusCode::OK,
@@ -429,13 +519,11 @@ pub async fn put(
 ) -> ApiResult<Response> {
     p.check_csrf(header_str(&headers, "x-csrf").as_deref())?;
     let path = file_path(&uri, "/fs/")?;
-    let content = String::from_utf8(body.to_vec())
-        .map_err(|_| ApiError::Unprocessable("body must be UTF-8 text".into()))?;
     let (status, body) = write(
         &st,
         &p,
         &path,
-        WriteOp::Put(content),
+        WriteOp::Put(body.to_vec()),
         if_match(&headers),
         header_str(&headers, "idempotency-key"),
     )
@@ -502,25 +590,22 @@ pub async fn post(
         .map_err(|_| ApiError::BadRequest("expected a form or ?mv=".into()))?;
     p.check_csrf(form.csrf.as_deref())?;
     let expected = form.if_match.filter(|s| !s.is_empty());
+    let attempted = form
+        .content
+        .clone()
+        .unwrap_or_default()
+        .replace("\r\n", "\n");
     let op = match form.method.as_deref() {
-        Some("PUT") => WriteOp::Put(
-            form.content
-                .clone()
-                .unwrap_or_default()
-                .replace("\r\n", "\n"),
-        ),
+        Some("PUT") => WriteOp::Put(attempted.clone().into_bytes()),
         Some("DELETE") => WriteOp::Delete,
         _ => return Err(ApiError::BadRequest("_method must be PUT or DELETE".into())),
     };
-    let attempted = match &op {
-        WriteOp::Put(c) => Some(c.clone()),
-        _ => None,
-    };
-    match write(&st, &p, &path, op.clone(), expected, form.idempotency_key).await {
-        Ok(_) => Ok(match op {
-            WriteOp::Delete => see_other(&format!("/fs/{}/", path.parent()).replace("//", "/")),
-            _ => see_other(&format!("/fs/{path}")),
-        }),
+    let is_put = matches!(op, WriteOp::Put(_));
+    match write(&st, &p, &path, op, expected, form.idempotency_key).await {
+        Ok(_) if is_put => Ok(see_other(&format!("/fs/{path}"))),
+        Ok(_) => Ok(see_other(
+            &format!("/fs/{}/", path.parent()).replace("//", "/"),
+        )),
         Err(ApiError::PreconditionFailed { sha, content }) => {
             // Show the browser agent the current text, with its own edit below, to redo.
             let csrf = p.csrf.clone().unwrap_or_default();
@@ -532,7 +617,7 @@ pub async fn post(
                 notice: Some(
                     "Someone changed this file since you opened it. The current text is in the box; redo your edit on top of it and save again.",
                 ),
-                attempted: attempted.as_deref(),
+                attempted: is_put.then_some(attempted.as_str()),
             });
             Ok((StatusCode::PRECONDITION_FAILED, Html(page.into_string())).into_response())
         }
@@ -553,9 +638,14 @@ pub async fn edit(State(st): State<Shared>, p: Principal, uri: Uri) -> ApiResult
     let path = file_path(&uri, "/edit/")?;
     let head = st.backend.head(&repo, false).await?;
     let current = st.backend.read_file(&repo, &head, path.as_str()).await?;
+    if current.as_ref().is_some_and(|c| c.text().is_none()) {
+        return Err(ApiError::Unprocessable(format!(
+            "{path} is a binary file: it can't be edited in the browser. Replace it with PUT /fs/{path}, and keep its text copy at /fs/{path}.md"
+        )));
+    }
     let page = views::edit_form(views::EditView {
         path: path.as_str(),
-        content: current.as_ref().map(|c| c.content.as_str()).unwrap_or(""),
+        content: current.as_ref().and_then(|c| c.text()).unwrap_or(""),
         if_match: current.as_ref().map(|c| c.sha.as_str()),
         csrf: &csrf,
         notice: current
@@ -564,4 +654,308 @@ pub async fn edit(State(st): State<Shared>, p: Principal, uri: Uri) -> ApiResult
         attempted: None,
     });
     Ok(Html(page.into_string()).into_response())
+}
+
+// ---- batch writes ----
+
+#[derive(Deserialize)]
+pub struct BatchWrite {
+    pub path: String,
+    /// Text content.
+    pub content: Option<String>,
+    /// Binary content, base64 (standard alphabet).
+    pub content_base64: Option<String>,
+    pub if_match: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct BatchDelete {
+    pub path: String,
+    pub if_match: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct BatchRequest {
+    #[serde(default)]
+    pub writes: Vec<BatchWrite>,
+    #[serde(default)]
+    pub deletes: Vec<BatchDelete>,
+    /// Optional short description for the commit message.
+    pub message: Option<String>,
+}
+
+pub const BATCH_MAX_ITEMS: usize = 100;
+pub const BATCH_MAX_BINARIES: usize = 25;
+pub const BATCH_MAX_BYTES: usize = 30 * 1024 * 1024;
+
+/// `POST /batch`: many file writes and deletes as one commit (all or nothing). Counts as
+/// one write for rate limits. Meant for imports and multi-file updates.
+pub async fn batch(
+    State(st): State<Shared>,
+    p: Principal,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    use base64::Engine;
+    p.check_csrf(header_str(&headers, "x-csrf").as_deref())?;
+    let req: BatchRequest = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::BadRequest(format!("expected JSON {{writes, deletes}}: {e}")))?;
+    let repo = p.repo()?;
+    let n = req.writes.len() + req.deletes.len();
+    if n == 0 {
+        return Err(ApiError::Unprocessable("nothing to write".into()));
+    }
+    if n > BATCH_MAX_ITEMS {
+        return Err(ApiError::Unprocessable(format!(
+            "at most {BATCH_MAX_ITEMS} files per batch"
+        )));
+    }
+    if p.scope == Scope::Device && !req.deletes.is_empty() {
+        return Err(ApiError::Forbidden(
+            "device tokens can only read and create files".into(),
+        ));
+    }
+
+    // Validate everything before touching the repo.
+    let mut writes: Vec<(MemPath, Vec<u8>, Option<String>)> = Vec::new();
+    let mut total = 0usize;
+    let mut binaries = 0usize;
+    for w in req.writes {
+        let path = MemPath::parse(&w.path, PathKind::File)?;
+        let bytes = match (w.content, w.content_base64) {
+            (Some(t), None) => t.into_bytes(),
+            (None, Some(b)) => base64::engine::general_purpose::STANDARD
+                .decode(b.trim())
+                .map_err(|_| {
+                    ApiError::Unprocessable(format!("{path}: content_base64 isn't valid base64"))
+                })?,
+            _ => {
+                return Err(ApiError::Unprocessable(format!(
+                    "{path}: give exactly one of content or content_base64"
+                )));
+            }
+        };
+        check_content(&bytes).map_err(|e| match e {
+            ApiError::SecretDetected { kind, line } => ApiError::Unprocessable(format!(
+                "{path}: refused: looks like it contains {kind} (line {line}); redact it as [redacted: <what it is> — in your vault]"
+            )),
+            ApiError::TooLarge(m) => ApiError::TooLarge(format!("{path}: {m}")),
+            other => other,
+        })?;
+        if as_text(&bytes).is_none() {
+            binaries += 1;
+        }
+        total += bytes.len();
+        writes.push((
+            path,
+            bytes,
+            w.if_match.map(|m| m.trim_matches('"').to_owned()),
+        ));
+    }
+    if binaries > BATCH_MAX_BINARIES {
+        return Err(ApiError::Unprocessable(format!(
+            "at most {BATCH_MAX_BINARIES} binary files per batch"
+        )));
+    }
+    if total > BATCH_MAX_BYTES {
+        return Err(ApiError::TooLarge(format!(
+            "a batch is limited to {} MB",
+            BATCH_MAX_BYTES / (1024 * 1024)
+        )));
+    }
+    let mut deletes: Vec<(MemPath, Option<String>)> = Vec::new();
+    for d in req.deletes {
+        deletes.push((
+            MemPath::parse(&d.path, PathKind::File)?,
+            d.if_match.map(|m| m.trim_matches('"').to_owned()),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for path in writes
+        .iter()
+        .map(|w| &w.0)
+        .chain(deletes.iter().map(|d| &d.0))
+    {
+        if !seen.insert(path.as_str()) {
+            return Err(ApiError::Unprocessable(format!(
+                "{path} appears twice in the batch"
+            )));
+        }
+    }
+
+    let idem_key = header_str(&headers, "idempotency-key");
+    let mut sorted: Vec<&str> = seen.iter().copied().collect();
+    sorted.sort_unstable();
+    let request_sig = format!(
+        "batch {n} {}",
+        crate::crypto::sha256(sorted.join("\n").as_bytes())
+            .iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    if let Some(key) = &idem_key
+        && let Some((req, status, body)) = st.store.idempotent(p.subject_id(), key).await?
+    {
+        if req != request_sig {
+            return Err(ApiError::Unprocessable(
+                "Idempotency-Key was already used for a different request".into(),
+            ));
+        }
+        let status = StatusCode::from_u16(status as u16).unwrap_or(StatusCode::OK);
+        return Ok(json_response(
+            status,
+            serde_json::from_str(&body).unwrap_or(Value::Null),
+        ));
+    }
+    if st.store.writes_this_hour(p.subject_id()).await? >= st.cfg.writes_per_hour {
+        return Err(ApiError::RateLimited {
+            retry_after: (3600 - crate::now() % 3600) as u64,
+        });
+    }
+
+    let author = p.author(&st.cfg.host());
+    let trailer = match &p.who {
+        Who::Owner => format!("PAS-Owner: {}", p.org.id),
+        Who::Agent { id, .. } => format!("PAS-Agent: {id}"),
+    };
+    let what: String = req
+        .message
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    let message = format!(
+        "{}: batch of {} write(s), {} delete(s){}{}\n\n{trailer}",
+        p.display_name(),
+        writes.len(),
+        deletes.len(),
+        if what.is_empty() { "" } else { ": " },
+        what
+    );
+
+    for attempt in 0..5u32 {
+        let head = st.backend.head(&repo, true).await?;
+        // One tree listing gives every file's current sha.
+        let tree: std::collections::HashMap<String, (String, u64)> = st
+            .backend
+            .list_all(&repo, &head)
+            .await?
+            .into_iter()
+            .map(|e| (e.path, (e.sha, e.size)))
+            .collect();
+        let mut conflicts = Vec::new();
+        for (path, _, want) in &writes {
+            let cur = tree.get(path.as_str()).map(|(s, _)| s);
+            if want.as_ref().is_some_and(|w| cur != Some(w)) {
+                conflicts.push(json!({ "path": path.as_str(), "sha": cur }));
+            }
+            if p.scope == Scope::Device && cur.is_some() {
+                return Err(ApiError::Forbidden(format!(
+                    "{path}: device tokens can only create new files"
+                )));
+            }
+        }
+        for (path, want) in &deletes {
+            let cur = tree.get(path.as_str()).map(|(s, _)| s);
+            if cur.is_none() {
+                return Err(ApiError::Unprocessable(format!(
+                    "{path}: no such file to delete"
+                )));
+            }
+            if want.as_ref().is_some_and(|w| cur != Some(w)) {
+                conflicts.push(json!({ "path": path.as_str(), "sha": cur }));
+            }
+        }
+        if !conflicts.is_empty() {
+            st.store
+                .audit(&p.org.id, &p.actor(), "batch", None, 412, Some(&head))
+                .await;
+            let mut resp = (
+                StatusCode::PRECONDITION_FAILED,
+                Json(json!({ "error": {
+                    "code": "precondition_failed",
+                    "message": "some files changed since you read them; re-read them, redo those edits, and resend",
+                    "conflicts": conflicts,
+                }})),
+            )
+                .into_response();
+            resp = with_cursor(resp, &head);
+            return Ok(resp);
+        }
+        let current_total: u64 = tree.values().map(|(_, s)| *s).sum();
+        let replaced: u64 = writes
+            .iter()
+            .filter_map(|(p, _, _)| tree.get(p.as_str()).map(|(_, s)| *s))
+            .sum();
+        if current_total - replaced + total as u64 > MAX_REPO_BYTES {
+            return Err(ApiError::TooLarge(format!(
+                "the memory is limited to {} MB in total",
+                MAX_REPO_BYTES / (1024 * 1024)
+            )));
+        }
+
+        let mut changes: Vec<Change> = writes
+            .iter()
+            .filter(|(path, bytes, _)| {
+                tree.get(path.as_str()).map(|(s, _)| s) != Some(&git_blob_sha(bytes))
+            })
+            .map(|(path, bytes, _)| Change {
+                path: path.to_string(),
+                content: Some(bytes.clone()),
+            })
+            .collect();
+        changes.extend(deletes.iter().map(|(path, _)| Change {
+            path: path.to_string(),
+            content: None,
+        }));
+        if changes.is_empty() {
+            return Ok(json_response(
+                StatusCode::OK,
+                json!({ "cursor": head, "unchanged": true }),
+            ));
+        }
+
+        match st
+            .backend
+            .commit(&repo, &head, &changes, &author, &message)
+            .await?
+        {
+            CommitOutcome::Committed(sha) => {
+                st.store.count_write(p.subject_id()).await?;
+                let body = json!({
+                    "cursor": sha,
+                    "written": writes.iter().map(|(path, bytes, _)| json!({
+                        "path": path.as_str(),
+                        "sha": git_blob_sha(bytes),
+                        "binary": as_text(bytes).is_none(),
+                    })).collect::<Vec<_>>(),
+                    "deleted": deletes.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(),
+                });
+                if let Some(key) = &idem_key {
+                    st.store
+                        .save_idempotent(p.subject_id(), key, &request_sig, 200, &body.to_string())
+                        .await?;
+                }
+                st.store
+                    .audit(
+                        &p.org.id,
+                        &p.actor(),
+                        "batch",
+                        Some(&format!("{} files", changes.len())),
+                        200,
+                        Some(&sha),
+                    )
+                    .await;
+                return Ok(json_response(StatusCode::OK, body));
+            }
+            CommitOutcome::NotFastForward => {
+                let base = 100u64 << attempt;
+                let jitter = rand::random::<u64>() % (base / 2 + 1);
+                tokio::time::sleep(Duration::from_millis(base / 2 + jitter)).await;
+            }
+        }
+    }
+    Err(ApiError::Busy { retry_after: 5 })
 }

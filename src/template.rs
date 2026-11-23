@@ -33,6 +33,10 @@ pub const FILES: &[(&str, &str)] = &[
         "threads/README.md",
         include_str!("../template/threads/README.md"),
     ),
+    (
+        "sources/README.md",
+        include_str!("../template/sources/README.md"),
+    ),
 ];
 
 pub fn render(content: &str, owner: &str, slug: &str, pas_url: &str) -> String {

@@ -3,6 +3,7 @@
 use crate::auth::{ADMIN_SESSION_TTL, API_KEY_TTL, Admin};
 use crate::crypto::{encrypt, generate_password, hash_password, totp};
 use crate::error::{ApiError, ApiResult};
+use crate::prompts::SignIn;
 use crate::repo::{Author, Change, CommitOutcome, Compare, RepoRef};
 use crate::state::Shared;
 use crate::types::{AgentName, MemPath, OrgSlug, PathKind, is_hidden};
@@ -194,10 +195,13 @@ pub async fn personalize_readme(
         let Some(readme) = st.backend.read_file(r, &head, "README.md").await? else {
             return Ok(());
         };
-        if !readme.content.contains("{{") {
+        let Some(current) = readme.text() else {
+            return Ok(());
+        };
+        if !current.contains("{{") {
             return Ok(());
         }
-        let content = crate::template::render(&readme.content, owner, slug, &st.cfg.base_url);
+        let content = crate::template::render(current, owner, slug, &st.cfg.base_url).into_bytes();
         let author = Author {
             name: "pas".into(),
             email: format!("pas@agents.{}", st.cfg.host()),
@@ -215,6 +219,102 @@ pub async fn personalize_readme(
         }
     }
     Ok(())
+}
+
+/// Replaces the repo's `README.md` with the latest template (owner-confirmed, one `pas` commit).
+pub async fn upgrade_readme(
+    State(st): State<Shared>,
+    Admin(p): Admin,
+    axum::Form(f): axum::Form<CsrfForm>,
+) -> ApiResult<Html<String>> {
+    p.check_csrf(Some(&f.csrf))?;
+    let r = p.repo()?;
+    let readme = crate::template::FILES
+        .iter()
+        .find(|(path, _)| *path == "README.md")
+        .map(|(_, c)| crate::template::render(c, &p.org.admin_name, &p.org.slug, &st.cfg.base_url))
+        .unwrap_or_default()
+        .into_bytes();
+    let author = Author {
+        name: "pas".into(),
+        email: format!("pas@agents.{}", st.cfg.host()),
+    };
+    for _ in 0..5 {
+        let head = st.backend.head(&r, true).await?;
+        let current = st.backend.read_file(&r, &head, "README.md").await?;
+        if current.as_ref().is_some_and(|c| c.bytes == readme) {
+            return Ok(Html(
+                views::message(
+                    "README is current",
+                    "README.md already matches the latest template.",
+                )
+                .into_string(),
+            ));
+        }
+        let changes = [Change {
+            path: "README.md".into(),
+            content: Some(readme.clone()),
+        }];
+        let msg = format!(
+            "pas: update README to template v{}",
+            crate::prompts::VERSION
+        );
+        if let CommitOutcome::Committed(sha) = st
+            .backend
+            .commit(&r, &head, &changes, &author, &msg)
+            .await?
+        {
+            st.store
+                .audit(
+                    &p.org.id,
+                    "owner",
+                    "readme_upgrade",
+                    Some("README.md"),
+                    200,
+                    Some(&sha),
+                )
+                .await;
+            return Ok(Html(
+                views::message(
+                    "README updated",
+                    &format!("Committed {} as pas.", &sha[..sha.len().min(8)]),
+                )
+                .into_string(),
+            ));
+        }
+    }
+    Err(ApiError::Busy { retry_after: 5 })
+}
+
+// ---- Import context ----
+
+#[derive(Deserialize)]
+pub struct ImportPageQuery {
+    source: Option<String>,
+    origin: Option<String>,
+}
+
+pub async fn import_page(
+    State(st): State<Shared>,
+    Admin(_p): Admin,
+    Query(q): Query<ImportPageQuery>,
+) -> ApiResult<Html<String>> {
+    let source = q.source.filter(|s| !s.trim().is_empty());
+    let result = source.as_ref().map(|s| {
+        let origin =
+            crate::prompts::origin_slug(q.origin.as_deref().filter(|o| !o.is_empty()).unwrap_or(s));
+        (
+            crate::prompts::import_url(&st.cfg.base_url, s, &origin),
+            crate::prompts::import(&st.cfg.base_url, s, &origin),
+        )
+    });
+    Ok(Html(
+        views::import_page(
+            source.as_deref(),
+            result.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
+        )
+        .into_string(),
+    ))
 }
 
 /// Admin sign-in without GitHub, for local development with the memory backend only.
@@ -257,6 +357,7 @@ pub async fn setup(State(st): State<Shared>, Admin(p): Admin) -> ApiResult<Html<
     Ok(Html(
         views::setup(views::SetupView {
             org: &p.org,
+            csrf: p.csrf.as_deref().unwrap_or(""),
             template_url,
             install_url,
         })
@@ -329,6 +430,7 @@ pub async fn create_agent(
             None,
         )
         .await;
+    let prompt = onboarding(&st, &p.org.slug, name.as_str(), SignIn::Vault);
     Ok(Html(
         views::credentials(views::Credentials {
             username: Some(&username),
@@ -336,9 +438,22 @@ pub async fn create_agent(
             totp_secret: shown.as_ref().map(|s| s.0.as_str()),
             totp_uri: shown.as_ref().map(|s| s.1.as_str()),
             api_key: None,
+            prompt: Some((&prompt.0, &prompt.1)),
         })
         .into_string(),
     ))
+}
+
+/// (one-line instruction, full prompt) for the credentials page.
+fn onboarding(st: &Shared, org: &str, agent: &str, how: SignIn) -> (String, String) {
+    let url = &st.cfg.base_url;
+    (
+        format!(
+            "Follow the instructions at {}",
+            crate::prompts::onboard_url(url, org, agent, how)
+        ),
+        crate::prompts::onboard(url, org, agent, how),
+    )
 }
 
 #[derive(Deserialize)]
@@ -372,6 +487,7 @@ pub async fn new_key(
     st.store
         .audit(&p.org.id, "owner", "agent_key", Some(&a.name), 200, None)
         .await;
+    let prompt = onboarding(&st, &p.org.slug, &a.name, SignIn::ApiKey);
     Ok(Html(
         views::credentials(views::Credentials {
             username: None,
@@ -379,6 +495,7 @@ pub async fn new_key(
             totp_secret: None,
             totp_uri: None,
             api_key: Some(&key),
+            prompt: Some((&prompt.0, &prompt.1)),
         })
         .into_string(),
     ))
@@ -401,6 +518,7 @@ pub async fn reset_agent(
     st.store
         .audit(&p.org.id, "owner", "agent_reset", Some(&a.name), 200, None)
         .await;
+    let prompt = onboarding(&st, &p.org.slug, &a.name, SignIn::Vault);
     Ok(Html(
         views::credentials(views::Credentials {
             username: Some(&username),
@@ -408,6 +526,7 @@ pub async fn reset_agent(
             totp_secret: shown.as_ref().map(|s| s.0.as_str()),
             totp_uri: shown.as_ref().map(|s| s.1.as_str()),
             api_key: None,
+            prompt: Some((&prompt.0, &prompt.1)),
         })
         .into_string(),
     ))
@@ -461,10 +580,12 @@ pub async fn bundle(
     let head = st.backend.head(&repo, true).await?;
 
     let mut out = String::new();
-    if let Some(readme) = st.backend.read_file(&repo, &head, "README.md").await? {
-        out.push_str(&readme.content);
-        out.push_str("\n\n");
-    }
+    // L0 agents can't reach PAS, so the README's API contract doesn't apply to them: a short
+    // intro instead, leaving the size budget for the files themselves.
+    out.push_str(&format!(
+        "This is {}'s memory, copied from PAS for you to remember. Each block below is one file.\n\n",
+        p.org.admin_name
+    ));
     for (_, path) in fields.iter().filter(|(k, _)| k == "file") {
         let Ok(path) = MemPath::parse(path, PathKind::File) else {
             continue;
@@ -472,7 +593,11 @@ pub async fn bundle(
         let Some(f) = st.backend.read_file(&repo, &head, path.as_str()).await? else {
             continue;
         };
-        let block = format!("=== {path}\n{}\n", f.content.trim_end());
+        // Bundles are text; binaries go in as their text copy (<file>.md) if selected.
+        let Some(t) = f.text() else {
+            continue;
+        };
+        let block = format!("=== {path}\n{}\n", t.trim_end());
         if out.len() + block.len() > limit {
             let room = limit.saturating_sub(out.len() + 40);
             if room > 200 {
@@ -582,6 +707,15 @@ pub async fn paste(
             .into_response());
         }
     };
+    for (path, content) in &blocks {
+        if let Err(e) = crate::fs::check_content(content.as_bytes()) {
+            return Ok(Html(
+                views::paste_form(&agents, &csrf, &f.text, Some(&format!("{path}: {e}")))
+                    .into_string(),
+            )
+            .into_response());
+        }
+    }
     let repo = p.repo()?;
 
     if f.step != "commit" {
@@ -592,7 +726,7 @@ pub async fn paste(
                 .backend
                 .read_file(&repo, &head, path.as_str())
                 .await?
-                .map(|b| b.content)
+                .and_then(|b| b.text().map(str::to_owned))
                 .unwrap_or_default();
             diffs.push((
                 path.to_string(),
@@ -609,7 +743,7 @@ pub async fn paste(
         .iter()
         .map(|(p, c)| Change {
             path: p.to_string(),
-            content: Some(c.clone()),
+            content: Some(c.clone().into_bytes()),
         })
         .collect();
     let author = Author {

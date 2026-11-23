@@ -176,7 +176,7 @@ async fn head_uses_etag_and_reads_files() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!((f.sha.as_str(), f.content.as_str()), ("blob1", "# Mom\n"));
+    assert_eq!((f.sha.as_str(), f.text().unwrap()), ("blob1", "# Mom\n"));
     assert!(
         g.read_file(&repo(), "abc123", "people/none.md")
             .await
@@ -186,7 +186,7 @@ async fn head_uses_etag_and_reads_files() {
     );
     // git's blob id for "# Mom\n"
     assert_eq!(
-        g.blob_sha("hello\n"),
+        pas::repo::git_blob_sha(b"hello\n"),
         "ce013625030ba8dba906f756967f9e9ca394464a"
     );
 }
@@ -207,5 +207,74 @@ async fn rate_limit_is_reported() {
     match gh(&server).head(&repo(), true).await {
         Err(pas::repo::RepoError::RateLimited(42)) => {}
         other => panic!("expected RateLimited(42), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn binary_files_are_uploaded_as_base64_blobs() {
+    use base64::Engine;
+    let server = MockServer::start().await;
+    mock_token(&server, 1).await;
+    let pdf: Vec<u8> = vec![b'%', b'P', b'D', b'F', 0, 255, 254, 1];
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&pdf);
+    Mock::given(method("GET"))
+        .and(path("/repos/o/memory/git/commits/head0"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "sha": "head0", "tree": { "sha": "tree0" } })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/o/memory/git/blobs"))
+        .and(body_partial_json(
+            json!({ "content": b64, "encoding": "base64" }),
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "sha": "blobpdf" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/o/memory/git/trees"))
+        .and(body_partial_json(json!({ "base_tree": "tree0", "tree": [
+            { "path": "doc.pdf", "mode": "100644", "type": "blob", "sha": "blobpdf" },
+            { "path": "doc.pdf.md", "mode": "100644", "type": "blob", "content": "text copy\n" },
+        ] })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "sha": "tree1" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/o/memory/git/commits"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "sha": "commit1" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/repos/o/memory/git/refs/heads/main"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "object": { "sha": "commit1" } })),
+        )
+        .mount(&server)
+        .await;
+    let changes = [
+        Change {
+            path: "doc.pdf".into(),
+            content: Some(pdf),
+        },
+        Change {
+            path: "doc.pdf.md".into(),
+            content: Some(b"text copy\n".to_vec()),
+        },
+    ];
+    let author = Author {
+        name: "instinct".into(),
+        email: "instinct@agents.pas.test".into(),
+    };
+    match gh(&server)
+        .commit(&repo(), "head0", &changes, &author, "instinct: batch")
+        .await
+        .unwrap()
+    {
+        CommitOutcome::Committed(sha) => assert_eq!(sha, "commit1"),
+        other => panic!("{other:?}"),
     }
 }
