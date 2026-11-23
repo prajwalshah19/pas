@@ -704,7 +704,11 @@ async fn admin_pages_and_agent_creation() {
             .await
             .unwrap()
             .unwrap();
-    let text = urlencoding::encode("=== people/dad.md\n# Dad\n- Golf on Sundays\n").into_owned();
+    let token = "ghp_1a2B3c4D5e6F7g8H9i0JkLmNoPqRsTuVwXyZ";
+    let text = urlencoding::encode(&format!(
+        "=== people/dad.md\n# Dad\n- Golf on Sundays\n{token}\n"
+    ))
+    .into_owned();
     let form = [
         ("cookie", admin.as_str()),
         ("content-type", "application/x-www-form-urlencoded"),
@@ -717,6 +721,8 @@ async fn admin_pages_and_agent_creation() {
             format!("csrf={csrf}&step=preview&agent={}&text={text}", agent.id),
         )
         .await;
+    assert!(!r.body.contains(token));
+    assert!(r.body.contains("masked github-pat on line 3"));
     assert!(r.body.contains("+- Golf on Sundays"), "{}", r.body);
     let r = t
         .req(
@@ -943,9 +949,9 @@ async fn binaries_are_stored_untouched_and_only_downloaded() {
 }
 
 #[tokio::test]
-async fn credentials_are_refused() {
+async fn known_keys_are_masked_not_refused() {
     let t = setup(1000).await;
-    let token = format!("ghp_{}", "A".repeat(36));
+    let token = "ghp_1a2B3c4D5e6F7g8H9i0JkLmNoPqRsTuVwXyZ";
     let r = t
         .api(
             "PUT",
@@ -954,39 +960,61 @@ async fn credentials_are_refused() {
             format!("# GitHub\ntoken {token}\n"),
         )
         .await;
-    assert_eq!(r.status, 422);
-    assert_eq!(r.json()["error"]["code"], "secret_detected");
-    assert!(
-        !r.body.contains(&token),
-        "the error must not echo the secret"
-    );
-    let r = t
-        .api(
-            "PUT",
-            "/fs/accounts/bank.md",
-            &[],
-            "Chase\npassword: hunter2hunter2\n",
-        )
-        .await;
-    assert_eq!(r.json()["error"]["code"], "secret_detected");
-    let r = t
-        .api(
-            "PUT",
-            "/fs/accounts/bank.md",
-            &[],
-            "Chase\npassword: [redacted: Chase login — in your vault]\n",
-        )
-        .await;
     assert_eq!(r.status, 201, "{}", r.body);
-    let r = t
+    assert_eq!(
+        r.json()["masked"],
+        serde_json::json!([{ "kind": "github-pat", "line": 2 }])
+    );
+    assert!(
+        !r.body.contains(token),
+        "the response must not echo the key"
+    );
+    let stored = t.api("GET", "/fs/accounts/github.md", &[], "").await;
+    assert_eq!(stored.body, "# GitHub\ntoken ghp_***\n");
+    // The ETag/sha returned is the stored (masked) file's.
+    assert_eq!(
+        r.json()["sha"].as_str().unwrap(),
+        stored.header("etag").trim_matches('"')
+    );
+
+    let retry = t
         .api(
             "PUT",
-            "/fs/money/card.md",
+            "/fs/accounts/github.md",
             &[],
-            "Visa 4111 1111 1111 1111\n",
+            format!("# GitHub\ntoken {token}\n"),
         )
         .await;
-    assert_eq!(r.json()["error"]["code"], "secret_detected");
+    assert_eq!(retry.json()["unchanged"], true);
+    assert_eq!(retry.json()["masked"], r.json()["masked"]);
+    let pdf = format!("%PDF-1.7\n{token}\n%%EOF");
+    let pdf_write = t.api("PUT", "/fs/sample.pdf", &[], pdf.clone()).await;
+    assert_eq!(pdf_write.json()["binary"], true);
+    assert_eq!(
+        t.api("GET", "/fs/sample.pdf?raw=1", &[], "").await.bytes,
+        pdf.as_bytes()
+    );
+
+    // Passwords and card numbers aren't touched any more.
+    for text in [
+        "Chase\npassword: hunter2hunter2\n",
+        "Visa 4111 1111 1111 1111\n",
+    ] {
+        let r = t.api("PUT", "/fs/accounts/plain.md", &[], text).await;
+        assert!(r.status.is_success(), "{}", r.body);
+        assert_eq!(r.json()["masked"], serde_json::json!([]));
+        assert_eq!(
+            t.api("GET", "/fs/accounts/plain.md", &[], "").await.body,
+            text
+        );
+    }
+
+    // Binaries are never inspected or changed, even if they contain a key.
+    let mut bin = vec![0u8, 255, 1];
+    bin.extend(token.as_bytes());
+    let r = t.api("PUT", "/fs/blob.bin", &[], bin.clone()).await;
+    assert_eq!(r.json()["masked"], serde_json::json!([]));
+    assert_eq!(t.api("GET", "/fs/blob.bin?raw=1", &[], "").await.bytes, bin);
 }
 
 #[tokio::test]
@@ -1066,14 +1094,22 @@ async fn batch_writes_are_one_atomic_commit() {
         404
     );
 
-    // Secrets and duplicates are refused before anything is written.
-    let token = format!("sk-ant-{}", "x".repeat(30));
-    let body =
-        serde_json::json!({ "writes": [{ "path": "a.md", "content": format!("key {token}") }] });
+    // Keys in a batch are masked per file and reported; duplicates are refused.
+    let stripe = "sk_live_4eC39HqLyjWDarjtT1zdp7dc";
+    let body = serde_json::json!({ "writes": [{ "path": "a.md", "content": format!("x\nkey {stripe}\n") }] });
+    let r = t.api("POST", "/batch", &[], body.to_string()).await;
+    assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(
-        t.api("POST", "/batch", &[], body.to_string()).await.status,
-        422
+        r.json()["written"][0]["masked"],
+        serde_json::json!([{ "kind": "stripe-access-token", "line": 2 }])
     );
+    assert_eq!(
+        t.api("GET", "/fs/a.md", &[], "").await.body,
+        "x\nkey sk_live_***\n"
+    );
+    let retry = t.api("POST", "/batch", &[], body.to_string()).await;
+    assert_eq!(retry.json()["unchanged"], true);
+    assert_eq!(retry.json()["written"], r.json()["written"]);
     let body = serde_json::json!({ "writes": [{ "path": "a.md", "content": "1" }, { "path": "a.md", "content": "2" }] });
     assert_eq!(
         t.api("POST", "/batch", &[], body.to_string()).await.status,

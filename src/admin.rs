@@ -700,22 +700,45 @@ pub async fn paste(
         .ok_or(ApiError::NotFound)?;
     let blocks = match parse_blocks(&f.text) {
         Ok(b) => b,
-        Err(e) => {
+        Err(_) => {
             return Ok(Html(
-                views::paste_form(&agents, &csrf, &f.text, Some(&e.to_string())).into_string(),
+                views::paste_form(
+                    &agents,
+                    &csrf,
+                    "",
+                    Some("Invalid file blocks or path; correct the original and paste again."),
+                )
+                .into_string(),
             )
             .into_response());
         }
     };
-    for (path, content) in &blocks {
-        if let Err(e) = crate::fs::check_content(content.as_bytes()) {
-            return Ok(Html(
-                views::paste_form(&agents, &csrf, &f.text, Some(&format!("{path}: {e}")))
-                    .into_string(),
-            )
-            .into_response());
+    // Same rules as agent writes: size limits, and known credentials masked before storing.
+    let mut prepared = Vec::with_capacity(blocks.len());
+    let mut notices = Vec::new();
+    for (path, content) in blocks {
+        if content.contains('\0') {
+            return Err(ApiError::BadRequest("Paste accepts text only".into()));
+        }
+        match crate::fs::prepare_content(content.into_bytes()) {
+            Ok((bytes, masked)) => {
+                notices.extend(
+                    masked
+                        .iter()
+                        .map(|m| format!("{path}: masked {} on line {}", m.kind, m.line)),
+                );
+                prepared.push((path, String::from_utf8(bytes).map_err(ApiError::internal)?));
+            }
+            Err(e) => {
+                return Ok(Html(
+                    views::paste_form(&agents, &csrf, "", Some(&format!("{path}: {e}")))
+                        .into_string(),
+                )
+                .into_response());
+            }
         }
     }
+    let blocks = prepared;
     let repo = p.repo()?;
 
     if f.step != "commit" {
@@ -733,8 +756,13 @@ pub async fn paste(
                 crate::repo::memory::unified(&old, content),
             ));
         }
+        let safe_text: String = blocks
+            .iter()
+            .map(|(path, content)| format!("=== {path}\n{content}"))
+            .collect();
         return Ok(Html(
-            views::paste_preview(&diffs, &agent.id, &agent.name, &f.text, &csrf).into_string(),
+            views::paste_preview(&diffs, &agent.id, &agent.name, &safe_text, &csrf, &notices)
+                .into_string(),
         )
         .into_response());
     }
@@ -776,7 +804,12 @@ pub async fn paste(
             return Ok(Html(
                 views::message(
                     "Committed",
-                    &format!("{} file(s) committed as {}.", changes.len(), agent.name),
+                    &format!(
+                        "{} file(s) committed as {}. {}",
+                        changes.len(),
+                        agent.name,
+                        notices.join("; ")
+                    ),
                 )
                 .into_string(),
             )

@@ -29,9 +29,10 @@ impl FileBlob {
     }
 }
 
-/// `Some(text)` for valid UTF-8 without NUL bytes; `None` means binary.
+/// PDF structure (including offsets) must stay byte-exact even in all-ASCII files.
+/// Otherwise treat NUL-free UTF-8 as text.
 pub fn as_text(bytes: &[u8]) -> Option<&str> {
-    if bytes.contains(&0) {
+    if bytes.starts_with(b"%PDF-") || bytes.contains(&0) {
         return None;
     }
     std::str::from_utf8(bytes).ok()

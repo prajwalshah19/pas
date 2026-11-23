@@ -456,12 +456,14 @@ pub fn paste_preview(
     agent_name: &str,
     text: &str,
     csrf: &str,
+    notices: &[String],
 ) -> Markup {
     page(
         "Review updates",
         html! {
             (admin_nav())
             h1 { "Review: " (diffs.len()) " file(s) from " (agent_name) }
+            @for notice in notices { p { (notice) } }
             @for (path, diff) in diffs { h3 { (path) } pre { (diff) } }
             form method="post" action="/paste" {
                 input type="hidden" name="csrf" value=(csrf);

@@ -1,166 +1,431 @@
-//! Refuses writes that look like credentials. Context is fair game for agents; passwords,
-//! keys, and card numbers aren't context, and once committed they'd live in git history.
-//! Only text is scanned: binaries are stored untouched and never opened.
+//! Masks provider credentials in text before it's stored. Nothing is refused: anything
+//! that reached an agent has already passed through an LLM, so PAS just keeps known keys
+//! out of git history and tells the writer what it masked. Binaries are never opened.
+//!
+//! The rules are the high-confidence, prefix-anchored provider rules from gitleaks'
+//! default config (https://github.com/gitleaks/gitleaks, `config/gitleaks.toml` at commit
+//! 5f6ec56cfa6f8c67648d863582c7ae2f206d5c1c, MIT License, Copyright (c) 2019 Zachary Rice;
+//! see `third_party/gitleaks-LICENSE`). Regexes and entropy thresholds are copied as-is.
+//! Go's `\w` is ASCII-only, so it's spelled `[0-9A-Za-z_]` here (Rust's is Unicode).
+//! Generic and entropy-only rules are left out on purpose, as are password lines and card
+//! numbers. PAS's own key formats are added at the end.
 
 use regex::Regex;
 use std::sync::LazyLock;
 
-struct Pattern {
-    kind: &'static str,
-    re: Regex,
+/// Something that was masked, reported to the writer without its value.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Masked {
+    /// Rule id, e.g. `github-pat` (gitleaks' ids).
+    pub kind: &'static str,
+    pub line: usize,
 }
 
-static PATTERNS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
-    let p = |kind, re: &str| Pattern {
-        kind,
-        re: Regex::new(re).expect("valid pattern"),
-    };
-    vec![
-        p(
-            "a private key",
-            r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----",
-        ),
-        p(
-            "a GitHub token",
-            r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}",
-        ),
-        p("a GitHub token", r"\bgithub_pat_[A-Za-z0-9_]{40,}"),
-        p("an API key", r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}"),
-        p("an AWS access key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-        p("a Slack token", r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
-        p("a Google API key", r"\bAIza[0-9A-Za-z_-]{35}"),
-        p("a Stripe key", r"\b[rs]k_live_[0-9A-Za-z]{20,}"),
-        p(
-            "a PAS API key",
-            r"\bpas_[1-9A-HJ-NP-Za-km-z]{6,}_[A-Za-z0-9_-]{30,}",
-        ),
-        p("a PAS device token", r"\bpdt_[A-Za-z0-9_-]{30,}"),
-    ]
-});
-
-static PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:password|passwd|pwd|passcode|passphrase)\s*[:=]\s*(\S{6,})").unwrap()
-});
-
-static CARD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d(?:[ -]?\d){14,15}\b").unwrap());
-
-fn line_of(text: &str, offset: usize) -> usize {
-    text[..offset].matches('\n').count() + 1
+struct Rule {
+    id: &'static str,
+    /// Minimum Shannon entropy of the secret (gitleaks' `entropy`), if any.
+    entropy: Option<f64>,
 }
 
-fn luhn(digits: &[u32]) -> bool {
-    let sum: u32 = digits
+const B: &str = r#"(?:[\x60'"\s;]|\\[nr]|$)"#;
+
+/// (id, regex with `{B}` for gitleaks' trailing boundary, entropy)
+const RULES: &[(&str, &str, Option<f64>)] = &[
+    (
+        "openai-api-key",
+        r"\b(sk-(?:proj|svcacct|admin)-(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})T3BlbkFJ(?:[A-Za-z0-9_-]{74}|[A-Za-z0-9_-]{58})\b|sk-[a-zA-Z0-9]{20}T3BlbkFJ[a-zA-Z0-9]{20}){B}",
+        Some(3.0),
+    ),
+    (
+        "anthropic-api-key",
+        r"\b(sk-ant-api03-[a-zA-Z0-9_\-]{93}AA){B}",
+        None,
+    ),
+    (
+        "anthropic-admin-api-key",
+        r"\b(sk-ant-admin01-[a-zA-Z0-9_\-]{93}AA){B}",
+        None,
+    ),
+    (
+        "stripe-access-token",
+        r"\b((?:sk|rk)_(?:test|live|prod)_[a-zA-Z0-9]{10,99}){B}",
+        Some(2.0),
+    ),
+    ("github-pat", r"ghp_[0-9a-zA-Z]{36}", Some(3.0)),
+    (
+        "github-fine-grained-pat",
+        r"github_pat_[0-9A-Za-z_]{82}",
+        Some(3.0),
+    ),
+    ("github-oauth", r"gho_[0-9a-zA-Z]{36}", Some(3.0)),
+    (
+        "github-app-token",
+        r"(?:ghu|ghs)_[0-9a-zA-Z]{36}",
+        Some(3.0),
+    ),
+    ("github-refresh-token", r"ghr_[0-9a-zA-Z]{36}", Some(3.0)),
+    (
+        "aws-access-token",
+        r"\b((?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16})\b",
+        Some(3.0),
+    ),
+    (
+        "slack-bot-token",
+        r"xoxb-[0-9]{10,13}-[0-9]{10,13}[a-zA-Z0-9-]*",
+        Some(3.0),
+    ),
+    (
+        "slack-user-token",
+        r"xox[pe](?:-[0-9]{10,13}){3}-[a-zA-Z0-9-]{28,34}",
+        Some(2.0),
+    ),
+    (
+        "slack-app-token",
+        r"(?i)xapp-\d-[A-Z0-9]+-\d+-[a-z0-9]+",
+        Some(2.0),
+    ),
+    (
+        "slack-config-access-token",
+        r"(?i)xoxe.xox[bp]-\d-[A-Z0-9]{163,166}",
+        Some(2.0),
+    ),
+    (
+        "slack-config-refresh-token",
+        r"(?i)xoxe-\d-[A-Z0-9]{146}",
+        Some(2.0),
+    ),
+    (
+        "slack-legacy-bot-token",
+        r"xoxb-[0-9]{8,14}-[a-zA-Z0-9]{18,26}",
+        Some(2.0),
+    ),
+    (
+        "slack-webhook-url",
+        r"(?:https?://)?hooks.slack.com/(?:services|workflows|triggers)/[A-Za-z0-9+/]{43,56}",
+        None,
+    ),
+    ("gcp-api-key", r"\b(AIza[0-9A-Za-z_-]{35}){B}", Some(4.0)),
+    (
+        "private-key",
+        r"(?i)-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----[\s\S-]{64,}?KEY(?: BLOCK)?-----",
+        None,
+    ),
+    ("gitlab-pat", r"glpat-[0-9A-Za-z_-]{20}", Some(3.0)),
+    (
+        "gitlab-pat-routable",
+        r"\bglpat-[0-9a-zA-Z_-]{27,300}\.[0-9a-z]{2}[0-9a-z]{7}\b",
+        Some(4.0),
+    ),
+    (
+        "huggingface-access-token",
+        r"\b(hf_(?i:[a-z]{34})){B}",
+        Some(2.0),
+    ),
+    (
+        "sendgrid-api-token",
+        r"\b(SG\.(?i)[a-z0-9=_\-\.]{66}){B}",
+        Some(2.0),
+    ),
+    (
+        "npm-access-token",
+        r"(?i)\b(npm_[a-z0-9]{36}){B}",
+        Some(2.0),
+    ),
+    (
+        "pypi-upload-token",
+        r"pypi-AgEIcHlwaS5vcmc[0-9A-Za-z_-]{50,1000}",
+        Some(3.0),
+    ),
+    ("shopify-access-token", r"shpat_[a-fA-F0-9]{32}", Some(2.0)),
+    ("digitalocean-pat", r"\b(dop_v1_[a-f0-9]{64}){B}", Some(3.0)),
+    ("doppler-api-token", r"dp\.pt\.(?i)[a-z0-9]{43}", Some(2.0)),
+    ("linear-api-key", r"lin_api_(?i)[a-z0-9]{40}", Some(2.0)),
+    (
+        "notion-api-token",
+        r"\b(ntn_[0-9]{11}[A-Za-z0-9]{32}[A-Za-z0-9]{3}){B}",
+        Some(4.0),
+    ),
+    (
+        "perplexity-api-key",
+        r"\b(pplx-[a-zA-Z0-9]{48})(?:[\x60'\x22\s;]|\\[nr]|$|\b)",
+        Some(4.0),
+    ),
+    (
+        "1password-service-account-token",
+        r"ops_eyJ[a-zA-Z0-9+/]{250,}={0,3}",
+        Some(4.0),
+    ),
+    (
+        "postman-api-token",
+        r"\b(PMAK-(?i)[a-f0-9]{24}\-[a-f0-9]{34}){B}",
+        Some(3.0),
+    ),
+    (
+        "databricks-api-token",
+        r"\b(dapi[a-f0-9]{32}(?:-\d)?){B}",
+        Some(3.0),
+    ),
+    (
+        "cloudflare-origin-ca-key",
+        r"\b(v1\.0-[a-f0-9]{24}-[a-f0-9]{146}){B}",
+        Some(2.0),
+    ),
+    // PAS's own credentials (not in gitleaks).
+    (
+        "pas-api-key",
+        r"\b(pas_[1-9A-HJ-NP-Za-km-z]{6,}_[A-Za-z0-9_-]{30,})",
+        None,
+    ),
+    ("pas-device-token", r"\b(pdt_[A-Za-z0-9_-]{30,})", None),
+];
+
+static COMPILED: LazyLock<Vec<(Rule, Regex)>> = LazyLock::new(|| {
+    RULES
         .iter()
-        .rev()
-        .enumerate()
-        .map(|(i, &d)| {
-            if i % 2 == 1 {
-                let x = d * 2;
-                if x > 9 { x - 9 } else { x }
-            } else {
-                d
-            }
+        .map(|(id, re, entropy)| {
+            let regex = re.replace("{B}", B);
+            let compiled = Regex::new(&regex).unwrap_or_else(|e| panic!("rule {id}: {e}"));
+            (
+                Rule {
+                    id,
+                    entropy: *entropy,
+                },
+                compiled,
+            )
         })
-        .sum();
-    sum.is_multiple_of(10)
+        .collect()
+});
+
+/// Provider prefixes kept in front of the mask, longest first.
+const PREFIXES: &[&str] = &[
+    "sk-ant-admin01-",
+    "sk-ant-api03-",
+    "sk-svcacct-",
+    "sk-admin-",
+    "sk-proj-",
+    "github_pat_",
+    "xoxe.xoxb-",
+    "xoxe.xoxp-",
+    "lin_api_",
+    "dop_v1_",
+    "sk_live_",
+    "sk_test_",
+    "sk_prod_",
+    "rk_live_",
+    "rk_test_",
+    "rk_prod_",
+    "shpat_",
+    "glpat-",
+    "dp.pt.",
+    "PMAK-",
+    "xoxb-",
+    "xoxp-",
+    "xoxe-",
+    "xapp-",
+    "pplx-",
+    "pypi-",
+    "v1.0-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "npm_",
+    "ntn_",
+    "ops_",
+    "pas_",
+    "pdt_",
+    "AIza",
+    "AKIA",
+    "ASIA",
+    "ABIA",
+    "ACCA",
+    "A3T",
+    "dapi",
+    "sk-",
+    "hf_",
+    "SG.",
+];
+
+fn shannon_entropy(s: &str) -> f64 {
+    let mut counts = std::collections::HashMap::new();
+    for c in s.chars() {
+        *counts.entry(c).or_insert(0usize) += 1;
+    }
+    let n = s.chars().count() as f64;
+    counts
+        .values()
+        .map(|&c| {
+            let p = c as f64 / n;
+            -p * p.log2()
+        })
+        .sum()
 }
 
-/// Visa, Mastercard, Amex, Discover prefixes.
-fn card_prefix(d: &str) -> bool {
-    let n2: u32 = d[..2].parse().unwrap_or(0);
-    let n4: u32 = d[..4].parse().unwrap_or(0);
-    d.starts_with('4')
-        || (51..=55).contains(&n2)
-        || (2221..=2720).contains(&n4)
-        || ((n2 == 34 || n2 == 37) && d.len() == 15)
-        || d.starts_with("6011")
-        || d.starts_with("65")
+/// The text that replaces a secret: its provider prefix (or a private key's header and
+/// footer) followed by `***`.
+fn mask_for(id: &str, secret: &str) -> String {
+    if id == "private-key" {
+        return "-----BEGIN PRIVATE KEY-----\n***\n-----END PRIVATE KEY-----".into();
+    }
+    if id == "slack-webhook-url" {
+        // Keep https://hooks.slack.com/services/ (the service and kind), mask the path.
+        if let Some(i) = secret.find("hooks.slack.com/") {
+            let after = &secret[i + "hooks.slack.com/".len()..];
+            let seg = after.split('/').next().unwrap_or("");
+            return format!("{}{seg}/***", &secret[..i + "hooks.slack.com/".len()]);
+        }
+    }
+    let lower = secret.to_ascii_lowercase();
+    let prefix = PREFIXES
+        .iter()
+        .find(|p| lower.starts_with(&p.to_ascii_lowercase()))
+        .map(|p| &secret[..p.len()])
+        .unwrap_or("");
+    format!("{prefix}***")
 }
 
-/// `Some((kind, line))` for the first thing that looks like a credential.
-pub fn scan(text: &str) -> Option<(&'static str, usize)> {
-    let mut found: Vec<(usize, &'static str)> = Vec::new();
-    for p in PATTERNS.iter() {
-        if let Some(m) = p.re.find(text) {
-            found.push((m.start(), p.kind));
+/// Replaces every high-confidence credential in `text` with a mask. Returns the new text
+/// and what was masked (kind and line, never the value).
+pub fn mask(text: &str) -> (String, Vec<Masked>) {
+    // (start, end, rule id) of each secret; the secret is capture group 1 when the rule has
+    // one (as in gitleaks), otherwise the whole match.
+    let mut spans: Vec<(usize, usize, &'static str)> = Vec::new();
+    for (rule, re) in COMPILED.iter() {
+        for caps in re.captures_iter(text) {
+            let m = caps.get(1).or_else(|| caps.get(0)).expect("match");
+            if let Some(min) = rule.entropy
+                && shannon_entropy(m.as_str()) < min
+            {
+                continue;
+            }
+            spans.push((m.start(), m.end(), rule.id));
         }
     }
-    for c in PASSWORD.captures_iter(text) {
-        let v = c.get(1).unwrap();
-        let value = v.as_str();
-        // Placeholders and masks are fine: [redacted: …], <in vault>, ********.
-        let placeholder = value.starts_with(['[', '<', '(', '{'])
-            || value
-                .chars()
-                .all(|ch| ch == '*' || ch == '•' || ch == 'x' || ch == 'X');
-        if !placeholder {
-            found.push((v.start(), "a password"));
-            break;
-        }
+    if spans.is_empty() {
+        return (text.to_owned(), Vec::new());
     }
-    for m in CARD.find_iter(text) {
-        let digits: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
-        let ds: Vec<u32> = digits.chars().filter_map(|c| c.to_digit(10)).collect();
-        if (15..=16).contains(&digits.len()) && card_prefix(&digits) && luhn(&ds) {
-            found.push((m.start(), "a card number"));
-            break;
+    // Earliest first; for overlaps keep the longest (a private key block beats a token inside it).
+    spans.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    let mut out = String::with_capacity(text.len());
+    let mut found = Vec::new();
+    let mut pos = 0;
+    let mut line = 1;
+    for (start, end, id) in spans {
+        if start < pos {
+            continue;
         }
+        out.push_str(&text[pos..start]);
+        out.push_str(&mask_for(id, &text[start..end]));
+        line += text[pos..start].bytes().filter(|&b| b == b'\n').count();
+        found.push(Masked { kind: id, line });
+        line += text[start..end].bytes().filter(|&b| b == b'\n').count();
+        pos = end;
     }
-    found
-        .into_iter()
-        .min_by_key(|(o, _)| *o)
-        .map(|(o, k)| (k, line_of(text, o)))
+    out.push_str(&text[pos..]);
+    (out, found)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::scan;
+    use super::mask;
 
-    #[test]
-    fn finds_credentials() {
-        let key = format!("ghp_{}", "a".repeat(36));
+    fn one(text: &str) -> (String, &'static str, usize) {
+        let (out, found) = mask(text);
         assert_eq!(
-            scan(&format!("ok\ntoken {key}")),
-            Some(("a GitHub token", 2))
+            found.len(),
+            1,
+            "expected one mask in {text:?}, got {found:?}"
         );
-        assert_eq!(
-            scan("-----BEGIN RSA PRIVATE KEY-----\nMII"),
-            Some(("a private key", 1))
-        );
-        assert_eq!(
-            scan("-----BEGIN OPENSSH PRIVATE KEY-----"),
-            Some(("a private key", 1))
-        );
-        assert!(scan(&format!("k: sk-ant-{}", "x".repeat(30))).is_some());
-        assert!(scan("AKIAIOSFODNN7EXAMPLE").is_some());
-        assert_eq!(
-            scan("Chase login\npassword: hunter2hunter2"),
-            Some(("a password", 2))
-        );
-        assert_eq!(
-            scan("card 4111 1111 1111 1111 exp 12/29"),
-            Some(("a card number", 1))
-        );
-        assert!(scan("amex 3782-822463-10005").is_some());
+        (out, found[0].kind, found[0].line)
     }
 
     #[test]
-    fn allows_context() {
-        for ok in [
-            "password: [redacted: Chase — in your vault]",
-            "Password: ********",
-            "No passwords, API keys, card numbers, or one-time codes.",
-            "Phone +1 (765) 555-0134, order 1234567890123456 placeholder",
-            "Use your password manager.",
-            "Authorization: Bearer <your PAS API key>",
-            "student id 0034123456, gpa 3.9",
-        ] {
-            assert_eq!(scan(ok), None, "{ok}");
-        }
+    fn masks_provider_keys_keeping_the_prefix() {
+        let ghp = "ghp_1a2B3c4D5e6F7g8H9i0JkLmNoPqRsTuVwXyZ";
+        let (out, kind, line) = one(&format!("notes\ntoken: {ghp}\n"));
         assert_eq!(
-            scan(include_str!("../template/README.md")),
-            None,
-            "README must pass its own check"
+            (out.as_str(), kind, line),
+            ("notes\ntoken: ghp_***\n", "github-pat", 2)
         );
+
+        let fill = |n: usize| -> String {
+            "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5zC2"
+                .chars()
+                .cycle()
+                .take(n)
+                .collect()
+        };
+        let ant = format!("sk-ant-api03-{}AA", fill(93));
+        let (out, kind, _) = one(&format!("ANTHROPIC_API_KEY=\"{ant}\"\n"));
+        assert_eq!(
+            (out.as_str(), kind),
+            (
+                "ANTHROPIC_API_KEY=\"sk-ant-api03-***\"\n",
+                "anthropic-api-key"
+            )
+        );
+
+        let stripe = "sk_live_4eC39HqLyjWDarjtT1zdp7dc";
+        let (out, kind, _) = one(&format!("stripe {stripe} ok"));
+        assert_eq!(
+            (out.as_str(), kind),
+            ("stripe sk_live_*** ok", "stripe-access-token")
+        );
+
+        let (out, kind, _) = one("aws AKIAQ7BYXRV3LGT6PNSW done");
+        assert_eq!(
+            (out.as_str(), kind),
+            ("aws AKIA*** done", "aws-access-token")
+        );
+
+        let openai = format!("sk-proj-{}T3BlbkFJ{}", fill(74), fill(74));
+        let (out, kind, _) = one(&format!("key {openai}\n"));
+        assert_eq!(
+            (out.as_str(), kind),
+            ("key sk-proj-***\n", "openai-api-key")
+        );
+    }
+
+    #[test]
+    fn masks_private_key_blocks() {
+        let pem = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----",
+            "MIIEowIBAAKCAQEA1b2c3d4e5f6g7h8i9j0".repeat(3)
+        );
+        let (out, kind, line) = one(&format!("deploy key:\n{pem}\nafter"));
+        assert_eq!(kind, "private-key");
+        assert_eq!(line, 2);
+        assert_eq!(
+            out,
+            "deploy key:\n-----BEGIN PRIVATE KEY-----\n***\n-----END PRIVATE KEY-----\nafter"
+        );
+    }
+
+    #[test]
+    fn leaves_ordinary_text_alone() {
+        for ok in [
+            "password: hunter2hunter2",
+            "Visa 4111 1111 1111 1111",
+            "sk-short and ghp_tooShort",
+            "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "No passwords, API keys, card numbers, or one-time codes.",
+            "masked already: ghp_*** sk-proj-*** sk_live_***",
+            include_str!("../template/README.md"),
+        ] {
+            let (out, found) = mask(ok);
+            assert!(found.is_empty(), "{ok:?} → {found:?}");
+            assert_eq!(out, ok);
+        }
+    }
+
+    #[test]
+    fn masking_is_idempotent() {
+        let text = "a ghp_1a2B3c4D5e6F7g8H9i0JkLmNoPqRsTuVwXyZ and AKIAQ7BYXRV3LGT6PNSW";
+        let (once, f1) = mask(text);
+        assert_eq!(f1.len(), 2);
+        let (twice, f2) = mask(&once);
+        assert_eq!(once, twice);
+        assert!(f2.is_empty());
     }
 }

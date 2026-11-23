@@ -237,9 +237,11 @@ async fn repo_size(st: &Shared, repo: &RepoRef, head: &str) -> ApiResult<u64> {
     Ok(total)
 }
 
-/// Size limits, and the credential check for text. Binaries are never inspected.
-pub fn check_content(bytes: &[u8]) -> ApiResult<()> {
-    match as_text(bytes) {
+/// Size limits, then masking for text: known provider credentials are replaced with their
+/// prefix plus `***` (see `secrets`). Nothing is refused for its content. Binaries are
+/// never inspected or changed.
+pub fn prepare_content(bytes: Vec<u8>) -> ApiResult<(Vec<u8>, Vec<crate::secrets::Masked>)> {
+    match as_text(&bytes) {
         Some(t) => {
             if bytes.len() > MAX_TEXT_BYTES {
                 return Err(ApiError::TooLarge(format!(
@@ -247,22 +249,19 @@ pub fn check_content(bytes: &[u8]) -> ApiResult<()> {
                     MAX_TEXT_BYTES / (1024 * 1024)
                 )));
             }
-            if let Some((kind, line)) = crate::secrets::scan(t) {
-                return Err(ApiError::SecretDetected {
-                    kind: kind.into(),
-                    line,
-                });
+            let (masked_text, masked) = crate::secrets::mask(t);
+            if masked.is_empty() {
+                Ok((bytes, masked))
+            } else {
+                Ok((masked_text.into_bytes(), masked))
             }
         }
-        None if bytes.len() > MAX_BINARY_BYTES => {
-            return Err(ApiError::TooLarge(format!(
-                "files are limited to {} MB",
-                MAX_BINARY_BYTES / (1024 * 1024)
-            )));
-        }
-        None => {}
+        None if bytes.len() > MAX_BINARY_BYTES => Err(ApiError::TooLarge(format!(
+            "files are limited to {} MB",
+            MAX_BINARY_BYTES / (1024 * 1024)
+        ))),
+        None => Ok((bytes, Vec::new())),
     }
-    Ok(())
 }
 
 /// One write: checks permissions, limits, idempotency, and `If-Match`, then commits with
@@ -281,22 +280,26 @@ pub async fn write(
             "device tokens can only read and create files".into(),
         ));
     }
-    if let WriteOp::Put(content) = &op
-        && let Err(e) = check_content(content)
-    {
-        let status = e.status().as_u16();
-        st.store
-            .audit(
-                &p.org.id,
-                &p.actor(),
-                "put",
-                Some(path.as_str()),
-                status,
-                None,
-            )
-            .await;
-        return Err(e);
-    }
+    let (op, masked) = match op {
+        WriteOp::Put(content) => match prepare_content(content) {
+            Ok((content, masked)) => (WriteOp::Put(content), masked),
+            Err(e) => {
+                let status = e.status().as_u16();
+                st.store
+                    .audit(
+                        &p.org.id,
+                        &p.actor(),
+                        "put",
+                        Some(path.as_str()),
+                        status,
+                        None,
+                    )
+                    .await;
+                return Err(e);
+            }
+        },
+        other => (other, Vec::new()),
+    };
     if let WriteOp::Move(to) = &op
         && to == path
     {
@@ -373,7 +376,7 @@ pub async fn write(
                 {
                     return Ok((
                         StatusCode::OK,
-                        json!({ "path": path.as_str(), "sha": c.sha, "cursor": head, "unchanged": true }),
+                        json!({ "path": path.as_str(), "sha": c.sha, "cursor": head, "unchanged": true, "masked": masked }),
                     ));
                 }
                 let old = current.as_ref().map(|c| c.bytes.len() as u64).unwrap_or(0);
@@ -454,6 +457,7 @@ pub async fn write(
                             "path": path.as_str(),
                             "sha": git_blob_sha(content),
                             "binary": as_text(content).is_none(),
+                            "masked": masked,
                             "cursor": sha,
                         }),
                     ),
@@ -602,6 +606,9 @@ pub async fn post(
     };
     let is_put = matches!(op, WriteOp::Put(_));
     match write(&st, &p, &path, op, expected, form.idempotency_key).await {
+        Ok((status, body)) if body["masked"].as_array().is_some_and(|v| !v.is_empty()) => {
+            Ok(json_response(status, body))
+        }
         Ok(_) if is_put => Ok(see_other(&format!("/fs/{path}"))),
         Ok(_) => Ok(see_other(
             &format!("/fs/{}/", path.parent()).replace("//", "/"),
@@ -617,7 +624,7 @@ pub async fn post(
                 notice: Some(
                     "Someone changed this file since you opened it. The current text is in the box; redo your edit on top of it and save again.",
                 ),
-                attempted: is_put.then_some(attempted.as_str()),
+                attempted: is_put.then_some(crate::secrets::mask(&attempted).0.as_str()),
             });
             Ok((StatusCode::PRECONDITION_FAILED, Html(page.into_string())).into_response())
         }
@@ -717,7 +724,7 @@ pub async fn batch(
     }
 
     // Validate everything before touching the repo.
-    let mut writes: Vec<(MemPath, Vec<u8>, Option<String>)> = Vec::new();
+    let mut writes = Vec::new();
     let mut total = 0usize;
     let mut binaries = 0usize;
     for w in req.writes {
@@ -735,10 +742,7 @@ pub async fn batch(
                 )));
             }
         };
-        check_content(&bytes).map_err(|e| match e {
-            ApiError::SecretDetected { kind, line } => ApiError::Unprocessable(format!(
-                "{path}: refused: looks like it contains {kind} (line {line}); redact it as [redacted: <what it is> — in your vault]"
-            )),
+        let (bytes, masked) = prepare_content(bytes).map_err(|e| match e {
             ApiError::TooLarge(m) => ApiError::TooLarge(format!("{path}: {m}")),
             other => other,
         })?;
@@ -750,6 +754,7 @@ pub async fn batch(
             path,
             bytes,
             w.if_match.map(|m| m.trim_matches('"').to_owned()),
+            masked,
         ));
     }
     if binaries > BATCH_MAX_BINARIES {
@@ -819,9 +824,8 @@ pub async fn batch(
         Who::Owner => format!("PAS-Owner: {}", p.org.id),
         Who::Agent { id, .. } => format!("PAS-Agent: {id}"),
     };
-    let what: String = req
-        .message
-        .unwrap_or_default()
+    let what: String = crate::secrets::mask(req.message.as_deref().unwrap_or_default())
+        .0
         .chars()
         .filter(|c| !c.is_control())
         .take(120)
@@ -835,6 +839,17 @@ pub async fn batch(
         what
     );
 
+    let written = writes
+        .iter()
+        .map(|(path, bytes, _, masked)| {
+            json!({
+                "path": path.as_str(),
+                "sha": git_blob_sha(bytes),
+                "binary": as_text(bytes).is_none(),
+                "masked": masked,
+            })
+        })
+        .collect::<Vec<_>>();
     for attempt in 0..5u32 {
         let head = st.backend.head(&repo, true).await?;
         // One tree listing gives every file's current sha.
@@ -846,7 +861,7 @@ pub async fn batch(
             .map(|e| (e.path, (e.sha, e.size)))
             .collect();
         let mut conflicts = Vec::new();
-        for (path, _, want) in &writes {
+        for (path, _, want, _) in &writes {
             let cur = tree.get(path.as_str()).map(|(s, _)| s);
             if want.as_ref().is_some_and(|w| cur != Some(w)) {
                 conflicts.push(json!({ "path": path.as_str(), "sha": cur }));
@@ -887,7 +902,7 @@ pub async fn batch(
         let current_total: u64 = tree.values().map(|(_, s)| *s).sum();
         let replaced: u64 = writes
             .iter()
-            .filter_map(|(p, _, _)| tree.get(p.as_str()).map(|(_, s)| *s))
+            .filter_map(|(p, _, _, _)| tree.get(p.as_str()).map(|(_, s)| *s))
             .sum();
         if current_total - replaced + total as u64 > MAX_REPO_BYTES {
             return Err(ApiError::TooLarge(format!(
@@ -898,10 +913,10 @@ pub async fn batch(
 
         let mut changes: Vec<Change> = writes
             .iter()
-            .filter(|(path, bytes, _)| {
+            .filter(|(path, bytes, _, _)| {
                 tree.get(path.as_str()).map(|(s, _)| s) != Some(&git_blob_sha(bytes))
             })
-            .map(|(path, bytes, _)| Change {
+            .map(|(path, bytes, _, _)| Change {
                 path: path.to_string(),
                 content: Some(bytes.clone()),
             })
@@ -913,7 +928,7 @@ pub async fn batch(
         if changes.is_empty() {
             return Ok(json_response(
                 StatusCode::OK,
-                json!({ "cursor": head, "unchanged": true }),
+                json!({ "cursor": head, "unchanged": true, "written": written, "deleted": [] }),
             ));
         }
 
@@ -926,11 +941,7 @@ pub async fn batch(
                 st.store.count_write(p.subject_id()).await?;
                 let body = json!({
                     "cursor": sha,
-                    "written": writes.iter().map(|(path, bytes, _)| json!({
-                        "path": path.as_str(),
-                        "sha": git_blob_sha(bytes),
-                        "binary": as_text(bytes).is_none(),
-                    })).collect::<Vec<_>>(),
+                    "written": written,
                     "deleted": deletes.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(),
                 });
                 if let Some(key) = &idem_key {
