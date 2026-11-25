@@ -398,14 +398,34 @@ fn new_credentials(st: &Shared, username: &str, with_totp: bool) -> NewCredentia
     (password, hash, enc, shown)
 }
 
+fn credential_response(c: views::Credentials<'_>) -> Response {
+    handoff_response(views::credentials(c))
+}
+
+fn handoff_response(page: maud::Markup) -> Response {
+    use axum::http::header;
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(views::COPY_SCRIPT));
+    let policy = format!("{}; script-src 'sha256-{hash}'", crate::DEFAULT_CSP);
+    (
+        [
+            (header::CONTENT_SECURITY_POLICY, policy.as_str()),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Html(page.into_string()),
+    )
+        .into_response()
+}
+
 pub async fn create_agent(
     State(st): State<Shared>,
     Admin(p): Admin,
     axum::Form(f): axum::Form<NewAgentForm>,
-) -> ApiResult<Html<String>> {
+) -> ApiResult<Response> {
     p.check_csrf(Some(&f.csrf))?;
     let provider = f.provider.as_deref().unwrap_or("other");
-    if !matches!(provider, "muse" | "grok" | "instinct" | "other") {
+    if !crate::types::PROVIDERS.iter().any(|p| p.id == provider) {
         return Err(ApiError::Unprocessable("Unknown agent type".into()));
     }
     let name = AgentName::parse(&f.name)?;
@@ -442,18 +462,15 @@ pub async fn create_agent(
         )
         .await;
     let prompt = onboarding(&st, &p.org.slug, name.as_str(), SignIn::Vault);
-    Ok(Html(
-        views::credentials(views::Credentials {
-            provider,
-            username: Some(&username),
-            password: Some(&password),
-            totp_secret: shown.as_ref().map(|s| s.0.as_str()),
-            totp_uri: shown.as_ref().map(|s| s.1.as_str()),
-            api_key: None,
-            prompt: Some((&prompt.0, &prompt.1)),
-        })
-        .into_string(),
-    ))
+    Ok(credential_response(views::Credentials {
+        provider,
+        username: Some(&username),
+        password: Some(&password),
+        totp_secret: shown.as_ref().map(|s| s.0.as_str()),
+        totp_uri: shown.as_ref().map(|s| s.1.as_str()),
+        api_key: None,
+        prompt: Some((&prompt.0, &prompt.1)),
+    }))
 }
 
 /// (one-line instruction, full prompt) for the credentials page.
@@ -487,12 +504,71 @@ async fn owned_agent(st: &Shared, org_id: &str, id: &str) -> ApiResult<crate::st
     Ok(a)
 }
 
+/// Display the handoff and access controls without issuing new credentials.
+pub async fn manage_agent(
+    State(st): State<Shared>,
+    Admin(p): Admin,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let a = owned_agent(&st, &p.org.id, &id).await?;
+    let how = if a.password_hash.is_some() {
+        SignIn::Vault
+    } else {
+        SignIn::Device
+    };
+    let prompt = onboarding(&st, &p.org.slug, &a.name, how);
+    Ok(handoff_response(views::manage_agent(
+        &a,
+        p.csrf.as_deref().unwrap_or(""),
+        &prompt.0,
+        &prompt.1,
+    )))
+}
+
+#[derive(Deserialize)]
+pub struct ContactForm {
+    csrf: String,
+    contact: String,
+}
+
+/// Normalize a phone number to `+` and digits; `None` clears it.
+pub fn normalize_phone(raw: &str) -> Result<Option<String>, ApiError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    let ok_chars = raw
+        .chars()
+        .all(|c| c.is_ascii_digit() || " +-().".contains(c));
+    if !ok_chars || !(7..=15).contains(&digits.len()) {
+        return Err(ApiError::Unprocessable(
+            "enter a phone number, like +1 415 555 0100".into(),
+        ));
+    }
+    let plus = if raw.starts_with('+') { "+" } else { "" };
+    Ok(Some(format!("{plus}{digits}")))
+}
+
+pub async fn set_contact(
+    State(st): State<Shared>,
+    Admin(p): Admin,
+    Path(id): Path<String>,
+    axum::Form(f): axum::Form<ContactForm>,
+) -> ApiResult<Response> {
+    p.check_csrf(Some(&f.csrf))?;
+    let a = owned_agent(&st, &p.org.id, &id).await?;
+    let contact = normalize_phone(&f.contact)?;
+    st.store.set_contact(&a.id, contact.as_deref()).await?;
+    Ok(axum::response::Redirect::to(&format!("/agents/{}/manage", a.id)).into_response())
+}
+
 pub async fn new_key(
     State(st): State<Shared>,
     Admin(p): Admin,
     Path(id): Path<String>,
     axum::Form(f): axum::Form<CsrfForm>,
-) -> ApiResult<Html<String>> {
+) -> ApiResult<Response> {
     p.check_csrf(Some(&f.csrf))?;
     let a = owned_agent(&st, &p.org.id, &id).await?;
     let key = st.store.create_api_key(&a.id, API_KEY_TTL).await?;
@@ -500,18 +576,15 @@ pub async fn new_key(
         .audit(&p.org.id, "owner", "agent_key", Some(&a.name), 200, None)
         .await;
     let prompt = onboarding(&st, &p.org.slug, &a.name, SignIn::ApiKey);
-    Ok(Html(
-        views::credentials(views::Credentials {
-            provider: &a.provider,
-            username: None,
-            password: None,
-            totp_secret: None,
-            totp_uri: None,
-            api_key: Some(&key),
-            prompt: Some((&prompt.0, &prompt.1)),
-        })
-        .into_string(),
-    ))
+    Ok(credential_response(views::Credentials {
+        provider: &a.provider,
+        username: None,
+        password: None,
+        totp_secret: None,
+        totp_uri: None,
+        api_key: Some(&key),
+        prompt: Some((&prompt.0, &prompt.1)),
+    }))
 }
 
 pub async fn reset_agent(
@@ -519,7 +592,7 @@ pub async fn reset_agent(
     Admin(p): Admin,
     Path(id): Path<String>,
     axum::Form(f): axum::Form<CsrfForm>,
-) -> ApiResult<Html<String>> {
+) -> ApiResult<Response> {
     p.check_csrf(Some(&f.csrf))?;
     let a = owned_agent(&st, &p.org.id, &id).await?;
     let username = format!("{}@{}", a.name, p.org.slug);
@@ -532,18 +605,15 @@ pub async fn reset_agent(
         .audit(&p.org.id, "owner", "agent_reset", Some(&a.name), 200, None)
         .await;
     let prompt = onboarding(&st, &p.org.slug, &a.name, SignIn::Vault);
-    Ok(Html(
-        views::credentials(views::Credentials {
-            provider: &a.provider,
-            username: Some(&username),
-            password: Some(&password),
-            totp_secret: shown.as_ref().map(|s| s.0.as_str()),
-            totp_uri: shown.as_ref().map(|s| s.1.as_str()),
-            api_key: None,
-            prompt: Some((&prompt.0, &prompt.1)),
-        })
-        .into_string(),
-    ))
+    Ok(credential_response(views::Credentials {
+        provider: &a.provider,
+        username: Some(&username),
+        password: Some(&password),
+        totp_secret: shown.as_ref().map(|s| s.0.as_str()),
+        totp_uri: shown.as_ref().map(|s| s.1.as_str()),
+        api_key: None,
+        prompt: Some((&prompt.0, &prompt.1)),
+    }))
 }
 
 pub async fn revoke_agent(

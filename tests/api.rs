@@ -1180,6 +1180,24 @@ async fn prompts_credentials_page_and_readme_upgrade() {
         r.body
     );
 
+    // Authorize exactly the inline bytes the browser receives, not arbitrary scripts.
+    let js = r
+        .body
+        .split_once("<script>")
+        .unwrap()
+        .1
+        .split_once("</script>")
+        .unwrap()
+        .0;
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(js));
+    let csp = r.header("content-security-policy");
+    assert!(
+        csp.split("; ")
+            .any(|d| d == format!("script-src 'sha256-{hash}'"))
+    );
+    assert_eq!(r.header("cache-control"), "no-store");
     for target in ["username", "password", "handoff", "full-prompt"] {
         assert!(r.body.contains(&format!("data-copy=\"{target}\"")));
     }
@@ -1196,6 +1214,23 @@ async fn prompts_credentials_page_and_readme_upgrade() {
             .provider,
         "muse"
     );
+    let agent =
+        t.st.store
+            .agent_by_name(&t.org_id, "marley")
+            .await
+            .unwrap()
+            .unwrap();
+    let manage = format!("/agents/{}/manage", agent.id);
+    let list = t.req("GET", "/agents", &[("cookie", &admin)], "").await;
+    assert!(list.body.contains(&manage));
+    let page = t.req("GET", &manage, &[("cookie", &admin)], "").await;
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("Manage marley") && page.body.contains("Copy and open Muse"));
+    for op in ["key", "reset", "revoke"] {
+        let action = format!("action=\"/agents/{}/{op}\"", agent.id);
+        assert!(page.body.contains(&action) && !list.body.contains(&action));
+    }
+    assert!(!page.body.contains("id=\"password\""));
     let r = t
         .req(
             "POST",
@@ -1205,6 +1240,108 @@ async fn prompts_credentials_page_and_readme_upgrade() {
         )
         .await;
     assert!(!r.body.contains("Copy and open Muse"));
+
+    // Instinct: each user's Instinct has its own number; once saved, the page texts it.
+    let r = t
+        .req(
+            "POST",
+            "/agents",
+            &form,
+            format!("csrf={csrf}&provider=instinct&name=scout"),
+        )
+        .await;
+    assert!(
+        r.body.contains("Each Instinct has its own number") && !r.body.contains("sms:"),
+        "{}",
+        r.body
+    );
+    let scout =
+        t.st.store
+            .agent_by_name(&t.org_id, "scout")
+            .await
+            .unwrap()
+            .unwrap();
+    let r = t
+        .req(
+            "POST",
+            &format!("/agents/{}/contact", scout.id),
+            &form,
+            format!("csrf={csrf}&contact=bad%3Cnumber"),
+        )
+        .await;
+    assert_eq!(r.status, 422);
+    let r = t
+        .req(
+            "POST",
+            &format!("/agents/{}/contact", scout.id),
+            &form,
+            format!("csrf={csrf}&contact=%2B1%20(415)%20555-0100"),
+        )
+        .await;
+    assert_eq!(r.status, 303);
+    let page = t
+        .req(
+            "GET",
+            &format!("/agents/{}/manage", scout.id),
+            &[("cookie", &admin)],
+            "",
+        )
+        .await;
+    assert!(
+        page.body
+            .contains("href=\"sms:+14155550100&amp;body=Follow%20the%20instructions"),
+        "{}",
+        page.body
+    );
+    assert!(page.body.contains("Text Instinct"));
+    // Hark and dots are types too; Muse with a saved number opens its WhatsApp chat directly.
+    for kind in ["hark", "dots"] {
+        let r = t
+            .req(
+                "POST",
+                "/agents",
+                &form,
+                format!("csrf={csrf}&provider={kind}&name={kind}-test"),
+            )
+            .await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    let marley =
+        t.st.store
+            .agent_by_name(&t.org_id, "marley")
+            .await
+            .unwrap()
+            .unwrap();
+    t.req(
+        "POST",
+        &format!("/agents/{}/contact", marley.id),
+        &form,
+        format!("csrf={csrf}&contact=%2B1%20555%20010%200199"),
+    )
+    .await;
+    let page = t
+        .req(
+            "GET",
+            &format!("/agents/{}/manage", marley.id),
+            &[("cookie", &admin)],
+            "",
+        )
+        .await;
+    assert!(
+        page.body
+            .contains("href=\"https://wa.me/15550100199?text=Follow"),
+        "{}",
+        page.body
+    );
+    let r = t
+        .req(
+            "POST",
+            "/agents",
+            &form,
+            format!("csrf={csrf}&provider=bogus&name=nope"),
+        )
+        .await;
+    assert_eq!(r.status, 422);
 
     // Import context page.
     let r = t

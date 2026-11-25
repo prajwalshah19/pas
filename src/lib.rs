@@ -1,6 +1,8 @@
 //! PAS relay: a user-owned memory for personal agents. Files live in the admin's private
 //! GitHub repo; the relay holds only identity (agents, sessions, audit).
 
+pub(crate) const DEFAULT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+
 pub mod admin;
 pub mod auth;
 pub mod changes;
@@ -64,7 +66,9 @@ pub fn router(st: Shared) -> Router {
         .route("/edit/{*path}", get(fs::edit))
         .route(
             "/batch",
-            post(fs::batch).layer(DefaultBodyLimit::max(fs::BATCH_MAX_BYTES * 4 / 3 + 1024 * 1024)),
+            post(fs::batch).layer(DefaultBodyLimit::max(
+                fs::BATCH_MAX_BYTES * 4 / 3 + 1024 * 1024,
+            )),
         )
         .route("/changes", get(changes::changes))
         .route("/whoami", get(login::whoami))
@@ -87,6 +91,8 @@ pub fn router(st: Shared) -> Router {
         .route("/setup/readme", post(admin::upgrade_readme))
         .route("/import", get(admin::import_page))
         .route("/agents", get(admin::agents_page).post(admin::create_agent))
+        .route("/agents/{id}/manage", get(admin::manage_agent))
+        .route("/agents/{id}/contact", post(admin::set_contact))
         .route("/agents/{id}/key", post(admin::new_key))
         .route("/agents/{id}/reset", post(admin::reset_agent))
         .route("/agents/{id}/revoke", post(admin::revoke_agent))
@@ -96,9 +102,13 @@ pub fn router(st: Shared) -> Router {
         .route("/webhooks/github", post(webhooks::github))
         .layer(DefaultBodyLimit::max(300 * 1024))
         // A handler panic becomes a normal 500 instead of a dropped connection.
-        .layer(CatchPanicLayer::custom(|_: Box<dyn std::any::Any + Send>| {
-            axum::response::IntoResponse::into_response(error::ApiError::internal("handler panicked"))
-        }))
+        .layer(CatchPanicLayer::custom(
+            |_: Box<dyn std::any::Any + Send>| {
+                axum::response::IntoResponse::into_response(error::ApiError::internal(
+                    "handler panicked",
+                ))
+            },
+        ))
         .layer(TimeoutLayer::with_status_code(
             axum::http::StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(90),
@@ -106,16 +116,14 @@ pub fn router(st: Shared) -> Router {
         // Outside the panic and timeout layers so their errors also become pages for browsers.
         .layer(axum::middleware::from_fn(web::html_errors))
         // Nothing PAS serves is ever sniffed or rendered as something else, framed, or
-        // allowed to run script; pages are plain HTML with inline styles only.
+        // allowed to run script by default. Credential pages allow one pinned copy handler.
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
         ))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(
-                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-            ),
+            HeaderValue::from_static(DEFAULT_CSP),
         ))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::REFERRER_POLICY,

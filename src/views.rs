@@ -7,7 +7,7 @@ use maud::{DOCTYPE, Markup, PreEscaped, html};
 
 const STYLE: &str = ":root{--bg:#fcfbfa;--fg:#3d2b27;--muted:#8a7c78;--line:#e4dedb;--soft:#f4f1ef}*{box-sizing:border-box}html{background:var(--bg);-webkit-text-size-adjust:100%}body{font-family:ui-sans-serif,system-ui,-apple-system,\"Segoe UI\",sans-serif;color:var(--fg);background:var(--bg);max-width:52rem;margin:3rem auto;padding:0 1.25rem;line-height:1.55;font-size:16px;-webkit-font-smoothing:antialiased}h1,h2,h3{font-weight:600;letter-spacing:-.01em;line-height:1.25}h1{font-size:1.6rem;margin:0 0 1.25rem}h2{font-size:1.2rem;margin:2.5rem 0 .75rem}a,a:visited{color:var(--fg);text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:3px}a:hover{text-decoration-color:var(--fg)}hr{border:0;border-top:1px dotted var(--line);margin:1.5rem 0}nav{color:var(--muted);font-size:.95rem}nav button{font-size:.85rem;padding:.15rem .7rem;border-radius:8px}pre{white-space:pre-wrap;background:var(--soft);padding:1rem 1.25rem;border-radius:12px;font-size:.9rem;line-height:1.7}code,pre,textarea{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}code{background:var(--soft);padding:.1rem .35rem;border-radius:6px;font-size:.9em}pre code{background:none;padding:0}table{border-collapse:collapse;width:100%}td,th{padding:.6rem .75rem .6rem 0;border-bottom:1px dotted var(--line);text-align:left;vertical-align:top}th{font-weight:500;color:var(--muted);font-size:.9rem}button,input[type=submit]{font:inherit;font-weight:500;color:var(--fg);background:#fff;border:1px solid var(--line);border-radius:10px;padding:.4rem 1rem;cursor:pointer}button:hover,input[type=submit]:hover{border-color:var(--muted)}button:disabled{opacity:.45;cursor:default}input:not([type=submit]):not([type=checkbox]):not([type=radio]),select,textarea{font:inherit;color:var(--fg);background:#fff;border:1px solid var(--line);border-radius:10px;padding:.45rem .7rem;max-width:100%}textarea{width:100%;font-size:.9rem}input:focus,select:focus,textarea:focus,button:focus-visible{outline:2px solid var(--line);outline-offset:1px;border-color:var(--muted)}label{color:var(--fg)}a[data-copy]{display:inline-block;font-weight:500;text-decoration:none;color:var(--fg);background:#fff;border:1px solid var(--line);border-radius:10px;padding:.4rem 1rem}a[data-copy]:hover{border-color:var(--muted)}details summary{cursor:pointer;color:var(--muted);font-size:.95rem}details[open] summary{margin-bottom:.4rem}details form{display:inline-block;margin:0 .35rem .35rem 0}details button{font-size:.85rem;padding:.2rem .7rem;border-radius:8px}#copy-status:empty{display:none}#copy-status{color:var(--muted);font-size:.9rem}@media(max-width:640px){body{margin:1.25rem auto;font-size:15px}h1{font-size:1.35rem}nav{display:flex;align-items:center;gap:.35rem;white-space:nowrap;overflow-x:auto;scrollbar-width:none;margin:0 -1.25rem;padding:.25rem 1.25rem;-webkit-mask-image:linear-gradient(90deg,#000 85%,transparent)}nav::-webkit-scrollbar{display:none}nav form{flex:none}hr{margin:.75rem 0 1.25rem}pre{padding:.85rem 1rem;font-size:.82rem}table{display:block;overflow-x:auto}td,th{padding:.5rem .6rem .5rem 0;font-size:.9rem}input:not([type=submit]):not([type=checkbox]):not([type=radio]),select{width:100%}}details{margin:1.25rem 0}nav[aria-label=Breadcrumb]{margin-bottom:1.25rem}nav [aria-current]{color:var(--fg)}form[action$=\"/key\"],form[action$=\"/reset\"],form[action$=\"/revoke\"]{display:inline-block;margin:0 .5rem .5rem 0}[data-copy]{position:relative;padding-left:2.2rem!important}[data-copy]::before,[data-copy]::after{content:\"\";position:absolute;width:.6rem;height:.6rem;border:1.5px solid currentColor;border-radius:3px;top:50%;left:.85rem}[data-copy]::before{margin-top:-.45rem}[data-copy]::after{margin:-.25rem 0 0 .22rem;background:#fff}[data-copied]::before{display:none}[data-copied]::after{width:.35rem;height:.65rem;margin:-.42rem 0 0 .2rem;border-width:0 2px 2px 0;border-radius:0;transform:rotate(45deg);background:none}#copy-status:not([data-kind=error]){position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}.note,.ok{padding:.85rem 1.1rem;border-radius:12px;border:1px solid var(--line)}.note{background:#fbf6ec}.ok{background:#f1f6ef}";
 
-pub fn page(title: &str, body: Markup) -> Markup {
+fn page(title: &str, back: Option<&str>, nav: Option<Markup>, body: Markup) -> Markup {
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -15,9 +15,13 @@ pub fn page(title: &str, body: Markup) -> Markup {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { (title) " · PAS" }
-                style { (PreEscaped(STYLE)) }
+                style { (PreEscaped(STYLE)) (".page-back{display:flex;align-items:center;width:max-content;min-width:1.5rem;min-height:1.5rem;margin:-1rem 0 .25rem -.2rem;color:var(--muted);text-decoration:none}.page-back:hover,.page-back:focus-visible{color:var(--fg)}.copy-box{position:relative}.copy-box pre,.copy-box textarea{padding-inline-end:3.8rem;overflow-wrap:anywhere}.copy-box textarea{display:block;resize:vertical}.copy-box button[data-copy]{position:absolute;inset-block-start:.45rem;inset-inline-end:.9rem;width:2.4rem;height:2.2rem;margin:0}") }
             }
-            body { (body) }
+            body {
+                @if let Some(nav) = nav { (nav) }
+                @if let Some(href) = back { a.page-back href=(href) aria-label="Back" title="Back" { "←" } }
+                (body)
+            }
         }
     }
 }
@@ -55,8 +59,15 @@ pub fn listing(path: &str, entries: &[Entry], cursor: &str) -> Markup {
     };
     page(
         &format!("Index of {shown}"),
+        Some(
+            &(if path.is_empty() {
+                "/".to_owned()
+            } else {
+                format!("/fs/{}", parent_dir(path.trim_end_matches('/')))
+            }),
+        ),
+        Some(crumbs(path)),
         html! {
-            (crumbs(path))
             h1 { "Index of " (shown) }
             pre {
                 @if !path.is_empty() { a href={ "/fs/" (parent_dir(path)) } { "../" } "\n" }
@@ -87,9 +98,10 @@ fn short(sha: &str) -> &str {
 pub fn file_view(path: &str, content: &str, sha: &str, cursor: &str) -> Markup {
     page(
         path,
+        Some(&(format!("/fs/{}", parent_dir(path)))),
+        Some(crumbs(path)),
         html! {
-            (crumbs(path))
-            p { a href={ "/fs/" (parent_dir(path)) } { "← folder" } " · " a href={ "/edit/" (path) } { "Edit" } }
+            p { a href={ "/edit/" (path) } { "Edit" } }
             h1 { (path) }
             pre { (content) }
             p { "sha: " code { (sha) } " · cursor: " code { (cursor) } }
@@ -101,9 +113,9 @@ pub fn file_view(path: &str, content: &str, sha: &str, cursor: &str) -> Markup {
 pub fn binary_view(path: &str, size: usize, sha: &str, cursor: &str) -> Markup {
     page(
         path,
+        Some(&(format!("/fs/{}", parent_dir(path)))),
+        Some(crumbs(path)),
         html! {
-            (crumbs(path))
-            p { a href={ "/fs/" (parent_dir(path)) } { "← folder" } }
             h1 { (path) }
             p { "Binary file, " (size) " bytes. PAS stores it untouched and never opens or displays it." }
             p { a href={ "/fs/" (path) "?raw=1" } { "Download the original" } " · "
@@ -126,9 +138,15 @@ pub fn edit_form(v: EditView) -> Markup {
     let idem = crate::crypto::random_token(12);
     page(
         &format!("Edit {}", v.path),
+        Some(
+            &(if v.if_match.is_some() {
+                format!("/fs/{}", v.path)
+            } else {
+                format!("/fs/{}", parent_dir(v.path))
+            }),
+        ),
+        Some(crumbs(v.path)),
         html! {
-            (crumbs(v.path))
-            p { a href={ "/fs/" (v.path) } { "← back" } }
             h1 { "Edit " (v.path) }
             @if let Some(n) = v.notice { p class="note" { (n) } }
             form method="post" action={ "/fs/" (v.path) } {
@@ -159,6 +177,8 @@ pub fn edit_form(v: EditView) -> Markup {
 pub fn login(error: Option<&str>) -> Markup {
     page(
         "Sign in",
+        Some("/"),
+        None,
         html! {
             h1 { "Agent sign-in" }
             p { "Sign in with the PAS login saved in your vault. Your username looks like " code { "agent@org" } "." }
@@ -177,6 +197,8 @@ pub fn login(error: Option<&str>) -> Markup {
 pub fn landing(github: bool, dev: bool) -> Markup {
     page(
         "PAS",
+        None,
+        None,
         html! {
             h1 { "PAS" }
             p { "A memory you own, shared with your personal agents." }
@@ -197,8 +219,9 @@ pub struct Dashboard<'a> {
 pub fn dashboard(d: Dashboard) -> Markup {
     page(
         "Home",
+        None,
+        Some(admin_nav()),
         html! {
-            (admin_nav())
             h1 { "Memory of " (d.org.admin_name) }
             p { "Org: " code { (d.org.slug) } ". Agents sign in at " code { "/login" } " as " code { "<agent>@" (d.org.slug) } "." }
             @match &d.org.repo_full_name {
@@ -228,8 +251,9 @@ pub fn audit_table(rows: &[AuditRow]) -> Markup {
 pub fn audit_page(rows: &[AuditRow]) -> Markup {
     page(
         "Audit",
+        Some("/"),
+        Some(admin_nav()),
         html! {
-            (admin_nav())
             h1 { "Audit log" }
             form method="get" action="/audit" {
                 label { "Who " input name="actor" placeholder="agent:grok"; } " "
@@ -266,8 +290,9 @@ pub struct SetupView<'a> {
 pub fn setup(v: SetupView) -> Markup {
     page(
         "Setup",
+        Some("/"),
+        Some(admin_nav()),
         html! {
-            (admin_nav())
             h1 { "Set up your memory" }
             ol {
                 li { "Create a private repo from the PAS template: "
@@ -295,8 +320,9 @@ pub fn setup(v: SetupView) -> Markup {
 pub fn import_page(source: Option<&str>, result: Option<(&str, &str)>) -> Markup {
     page(
         "Import context",
+        Some("/"),
+        Some(admin_nav()),
         html! {
-            (admin_nav())
             h1 { "Import context" }
             p { "Bring context from anywhere (a Drive folder, Notion, an export, another agent's memory) into PAS as originals, with text copies, a manifest, and hubs. The agent doing the import needs access to the source." }
             form method="get" action="/import" {
@@ -319,24 +345,24 @@ pub fn import_page(source: Option<&str>, result: Option<(&str, &str)>) -> Markup
 pub fn agents_page(agents: &[Agent], csrf: &str, slug: &str) -> Markup {
     page(
         "Agents",
+        Some("/"),
+        Some(admin_nav()),
         html! {
-            (admin_nav())
             h1 { "Agents" }
             table {
-                tr { th { "Name" } th { "Type" } th { "Login" } th { "One-time code" } th { "Created" } th { "" } }
+                tr { th { "Name" } th { "Type" } th { "Login" } th { "TOTP" } th { "Created" } }
                 @for a in agents {
                     tr {
-                        td { (a.name) } td { (a.provider) }
+                        td { (a.name) @if a.revoked_at.is_some() { " (revoked)" } }
+                        td { (crate::types::provider(&a.provider).label) }
                         td { @if a.password_hash.is_some() { code { (a.name) "@" (slug) } } @else { "device only" } }
                         td { @if a.totp_secret.is_some() { "on" } @else { "off" } }
-                        td { (fmt_time(a.created_at)) }
                         td {
-                            @if a.revoked_at.is_some() { "revoked" } @else {
-                                form method="post" action={ "/agents/" (a.id) "/key" } style="display:inline" { input type="hidden" name="csrf" value=(csrf); button { "New API key" } }
-                                " "
-                                form method="post" action={ "/agents/" (a.id) "/reset" } style="display:inline" { input type="hidden" name="csrf" value=(csrf); input type="hidden" name="totp" value=(if a.totp_secret.is_some() { "on" } else { "" }); button { "New password" } }
-                                " "
-                                form method="post" action={ "/agents/" (a.id) "/revoke" } style="display:inline" { input type="hidden" name="csrf" value=(csrf); button { "Revoke" } }
+                            div style="display:flex;align-items:flex-start;justify-content:space-between;gap:1em" {
+                                span { (fmt_time(a.created_at)) }
+                                @if a.revoked_at.is_none() {
+                                    a href={ "/agents/" (a.id) "/manage" } aria-label={ "Manage " (a.name) } title={ "Manage " (a.name) } { "↗" }
+                                }
                             }
                         }
                     }
@@ -347,8 +373,7 @@ pub fn agents_page(agents: &[Agent], csrf: &str, slug: &str) -> Markup {
                 input type="hidden" name="csrf" value=(csrf);
                 p { label { "Agent type " select name="provider" required {
                     option value="" selected disabled { "Choose a type" }
-                    option value="muse" { "Muse" } option value="grok" { "Grok Bot" }
-                    option value="instinct" { "Instinct" } option value="other" { "Other" }
+                    @for p in crate::types::PROVIDERS { option value=(p.id) { (p.label) } }
                 } } }
                 p { label { "Name " input name="name" placeholder="e.g. marley" required; } }
                 p { label { input type="checkbox" name="totp"; " Require a one-time code (only if the agent's vault supports TOTP)" } }
@@ -369,11 +394,15 @@ pub struct Credentials<'a> {
     pub prompt: Option<(&'a str, &'a str)>,
 }
 
+pub const COPY_SCRIPT: &str = include_str!("onboarding-copy.js");
+
 pub fn credentials(c: Credentials) -> Markup {
     page(
         "Save these now",
+        Some("/agents"),
+        Some(admin_nav()),
         html! {
-            (admin_nav())
+            @if c.password.is_some() || c.api_key.is_some() {
             h1 { "Save these in the agent's vault now" }
             p class="note" { "They won't be shown again. Don't paste them into the agent's chat." }
             table {
@@ -386,41 +415,85 @@ pub fn credentials(c: Credentials) -> Markup {
                     }
                 }
             }
-            @if let Some((line, prompt)) = c.prompt {
-                h2 { "Then give the agent this" }
+            }
+            @if let Some((line, prompt)) = c.prompt { (handoff(c.provider, None, line, prompt)) }
+            p { a href="/agents" { "Done" } }
+        },
+    )
+}
+
+fn corner_copy(id: &str, label: &str) -> Markup {
+    html! { button type="button" data-copy=(id) aria-label=(label) title=(label) {} }
+}
+
+fn handoff(provider: &str, contact: Option<&str>, line: &str, prompt: &str) -> Markup {
+    html! {
+                h2 { "Agent onboarding message" }
                 p { "After the login is in its vault, send the agent this one line. It contains no secrets." }
-                pre id="handoff" { (line) }
-                button type="button" data-copy="handoff" { "Copy onboarding message" }
-                @match c.provider {
-                    "muse" => { " " button type="button" data-copy="handoff" data-open-muse="true" { "Copy and open Muse" }
-                        p { "Paste the copied message in your Muse chat. Nothing is sent automatically." } }
-                    "grok" => { " " a href=(format!("grokbot://app/v1/prompt?text={}", urlencoding::encode(line))) { "Open draft in primary Grok Bot" } }
-                    "instinct" => { p { "Paste the copied message into your existing Instinct conversation." } }
-                    _ => {}
+                div class="copy-box" {
+                    pre id="handoff" { (line) }
+                    (corner_copy("handoff", "Copy onboarding message"))
+                }
+                @let p = crate::types::provider(provider);
+                @if p.id == "grok" {
+                    a href=(format!("https://cursor.com/grok-bot/link/v1/prompt?text={}", urlencoding::encode(line))) target="_blank" rel="noopener noreferrer" { "Open draft in primary Grok Bot ↗" }
+                } @else if let (Some(number), Some(channel)) = (contact, p.texts) {
+                    @match channel {
+                        crate::types::Channel::Sms => {
+                            a href=(format!("sms:{number}&body={}", urlencoding::encode(line))) data-copy="handoff" { "Text " (p.label) " ↗" }
+                            p { "Opens Messages to your " (p.label) " with the message filled in, and copies it in case Messages leaves it out. Nothing is sent automatically." }
+                        }
+                        crate::types::Channel::WhatsApp => {
+                            a href=(format!("https://wa.me/{}?text={}", number.trim_start_matches('+'), urlencoding::encode(line))) target="_blank" rel="noopener noreferrer" data-copy="handoff" { "Message " (p.label) " on WhatsApp ↗" }
+                            p { "Opens your " (p.label) " chat in WhatsApp with the message filled in. Nothing is sent automatically." }
+                        }
+                    }
+                } @else if p.texts.is_some() && p.web.is_none() {
+                    p { "Save your " (p.label) "'s number on its Manage page to text it from here. Each " (p.label) " has its own number." }
+                } @else if let Some(url) = p.web {
+                    a href=(url) target="_blank" rel="noopener noreferrer" data-copy="handoff" { "Copy and open " (p.label) " ↗" }
+                    p { "Paste the copied message in your " (p.label) " chat. Nothing is sent automatically." }
                 }
                 details {
                     summary { "Full onboarding prompt (same thing, if the agent can't open links)" }
-                    textarea id="full-prompt" rows="22" readonly { (prompt) }
-                    button type="button" data-copy="full-prompt" { "Copy full prompt" }
+                    div class="copy-box" {
+                        textarea id="full-prompt" rows="22" readonly { (prompt) }
+                        (corner_copy("full-prompt", "Copy full prompt"))
+                    }
                 }
-            }
             p id="copy-status" role="status" {}
-            script { (PreEscaped(r#"document.addEventListener('click', async event => {
-                const button = event.target.closest('button[data-copy]');
-                if (!button) return;
-                const field = document.getElementById(button.dataset.copy);
-                const status = document.getElementById('copy-status');
-                try {
-                    await navigator.clipboard.writeText(field.value ?? field.textContent);
-                    if (button.dataset.openMuse) { window.location.assign('https://muse.ai/'); return; }
-                    status.textContent = (button.getAttribute('aria-label') || button.textContent).replace(/^Copy /i, '') + ' copied.';
-                } catch {
-                    if (field.select) { field.focus(); field.select(); }
-                    else { const range = document.createRange(); range.selectNodeContents(field); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(range); }
-                    status.textContent = 'Use your browser’s Copy command for the selected text.';
-                }
-            });"#)) }
-            p { a href="/agents" { "Done" } }
+            script { (PreEscaped(COPY_SCRIPT)) }
+    }
+}
+
+fn contact_form(agent: &Agent, csrf: &str) -> Markup {
+    let p = crate::types::provider(&agent.provider);
+    let channel = match p.texts {
+        Some(crate::types::Channel::WhatsApp) => "WhatsApp number",
+        _ => "number",
+    };
+    html! {
+        form method="post" action={ "/agents/" (agent.id) "/contact" } {
+            input type="hidden" name="csrf" value=(csrf);
+            p { label { "Your " (p.label) "'s " (channel) " " input name="contact" type="tel" autocomplete="off" placeholder="+1 415 555 0100" value=(agent.contact.as_deref().unwrap_or("")); }
+                " " button { "Save" } }
+        }
+    }
+}
+
+pub fn manage_agent(agent: &Agent, csrf: &str, line: &str, prompt: &str) -> Markup {
+    page(
+        "Manage agent",
+        Some("/agents"),
+        Some(admin_nav()),
+        html! {
+            h1 { "Manage " (agent.name) }
+            (handoff(&agent.provider, agent.contact.as_deref(), line, prompt))
+            @if crate::types::provider(&agent.provider).texts.is_some() { (contact_form(agent, csrf)) }
+            h2 { "Manage" }
+                                    form method="post" action={ "/agents/" (agent.id) "/key" } { input type="hidden" name="csrf" value=(csrf); button { "New API key" } }
+                                    form method="post" action={ "/agents/" (agent.id) "/reset" } { input type="hidden" name="csrf" value=(csrf); input type="hidden" name="totp" value=(if agent.totp_secret.is_some() { "on" } else { "" }); button { "New password" } }
+                                    form method="post" action={ "/agents/" (agent.id) "/revoke" } { input type="hidden" name="csrf" value=(csrf); button { "Revoke" } }
         },
     )
 }
@@ -428,8 +501,9 @@ pub fn credentials(c: Credentials) -> Markup {
 pub fn device_approve(pending: &[DeviceCode], csrf: &str, message: Option<&str>) -> Markup {
     page(
         "Device codes",
+        Some("/"),
+        Some(admin_nav()),
         html! {
-            (admin_nav())
             h1 { "Approve a device code" }
             @if let Some(m) = message { p class="ok" { (m) } }
             p { "An agent without a vault asked for access. Check the name and code match what it showed you." }
@@ -450,8 +524,9 @@ pub fn device_approve(pending: &[DeviceCode], csrf: &str, message: Option<&str>)
 pub fn bundle_form(files: &[Entry], agents: &[Agent], csrf: &str) -> Markup {
     page(
         "Copy for an agent",
+        Some("/"),
+        Some(admin_nav()),
         html! {
-            (admin_nav())
             h1 { "Copy memory for an agent (L0)" }
             form method="post" action="/bundle" {
                 input type="hidden" name="csrf" value=(csrf);
@@ -468,8 +543,9 @@ pub fn bundle_form(files: &[Entry], agents: &[Agent], csrf: &str) -> Markup {
 pub fn bundle_result(text: &str, changed_since_last: Option<&[String]>) -> Markup {
     page(
         "Bundle",
+        Some("/bundle"),
+        Some(admin_nav()),
         html! {
-            (admin_nav())
             h1 { "Copy this into the agent" }
             @if let Some(c) = changed_since_last {
                 p { "Changed since this agent's last bundle: " @if c.is_empty() { "nothing" } @else { (c.join(", ")) } }
@@ -482,8 +558,9 @@ pub fn bundle_result(text: &str, changed_since_last: Option<&[String]>) -> Marku
 pub fn paste_form(agents: &[Agent], csrf: &str, text: &str, error: Option<&str>) -> Markup {
     page(
         "Paste updates",
+        Some("/"),
+        Some(admin_nav()),
         html! {
-            (admin_nav())
             h1 { "Paste updates from an agent (L0)" }
             p { "One block per file: a line " code { "=== <path>" } " followed by the file's full new content." }
             @if let Some(e) = error { p class="note" { (e) } }
@@ -508,8 +585,9 @@ pub fn paste_preview(
 ) -> Markup {
     page(
         "Review updates",
+        Some("/paste"),
+        Some(admin_nav()),
         html! {
-            (admin_nav())
             h1 { "Review: " (diffs.len()) " file(s) from " (agent_name) }
             @for notice in notices { p { (notice) } }
             @for (path, diff) in diffs { h3 { (path) } pre { (diff) } }
@@ -527,6 +605,8 @@ pub fn paste_preview(
 pub fn message(title: &str, msg: &str) -> Markup {
     page(
         title,
+        Some("/"),
+        None,
         html! { h1 { (title) } p { (msg) } p { a href="/" { "Home" } } },
     )
 }
@@ -535,11 +615,13 @@ pub fn message(title: &str, msg: &str) -> Markup {
 pub fn error_page(status: u16, code: &str, message: &str, back: &str) -> Markup {
     page(
         "Error",
+        Some(back),
+        None,
         html! {
             h1 { "Something went wrong" }
             p.note { (message) }
             p { small { "HTTP " (status) " · " code { (code) } } }
-            p { a href=(back) { "← Back" } " · " a href="/" { "Home" } }
+            p { a href="/" { "Home" } }
         },
     )
 }

@@ -41,6 +41,7 @@ pub struct Agent {
     pub org_id: String,
     pub name: String,
     pub provider: String,
+    pub contact: Option<String>,
     pub password_hash: Option<String>,
     pub totp_secret: Option<Vec<u8>>,
     pub last_bundle_cursor: Option<String>,
@@ -106,13 +107,30 @@ impl Store {
         let opts = SqliteConnectOptions::from_str(url)?
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .foreign_keys(true)
             .busy_timeout(std::time::Duration::from_secs(5));
+        // Migrate on one connection with foreign keys off, as SQLite requires for rebuilding a
+        // table that others reference (sqlx wraps each migration in a transaction, where the
+        // pragma can't change). Then check nothing was left dangling before serving.
+        {
+            use sqlx::Connection;
+            let mut conn =
+                sqlx::SqliteConnection::connect_with(&opts.clone().foreign_keys(false)).await?;
+            sqlx::migrate!("./migrations").run(&mut conn).await?;
+            let dangling: Vec<(String,)> =
+                sqlx::query_as("select \"table\" from pragma_foreign_key_check")
+                    .fetch_all(&mut conn)
+                    .await?;
+            if !dangling.is_empty() {
+                return Err(sqlx::Error::Protocol(format!(
+                    "foreign key check failed after migrating: {dangling:?}"
+                )));
+            }
+            conn.close().await?;
+        }
         let pool = SqlitePoolOptions::new()
             .max_connections(8)
-            .connect_with(opts)
+            .connect_with(opts.foreign_keys(true))
             .await?;
-        sqlx::migrate!("./migrations").run(&pool).await?;
         Ok(Store { pool })
     }
 
@@ -252,6 +270,15 @@ impl Store {
         .bind(org_id)
         .fetch_all(&self.pool)
         .await
+    }
+
+    pub async fn set_contact(&self, agent_id: &str, contact: Option<&str>) -> sqlx::Result<()> {
+        sqlx::query("update agents set contact = ? where id = ?")
+            .bind(contact)
+            .bind(agent_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn set_credentials(

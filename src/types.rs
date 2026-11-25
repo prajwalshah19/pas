@@ -264,3 +264,71 @@ mod tests {
         assert!(p.parent().is_root());
     }
 }
+
+/// How the owner reaches an agent by text, if it has a number they can save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    Sms,
+    WhatsApp,
+}
+
+/// A kind of personal agent, and how PAS hands it the onboarding message.
+#[derive(Debug)]
+pub struct Provider {
+    pub id: &'static str,
+    pub label: &'static str,
+    /// Opened in a new tab after copying the message, when there's no number to text.
+    pub web: Option<&'static str>,
+    /// Each user's agent has its own number on this channel, which the owner can save.
+    pub texts: Option<Channel>,
+}
+
+/// Agent types PAS offers. Each one must have (1) a vault that signs in to websites without the
+/// model seeing the password, since agents log in to PAS from their vault, and (2) its own cloud
+/// browser, since the onboarding flow is browser-based. "Other" covers anything else.
+pub const PROVIDERS: &[Provider] = &[
+    Provider {
+        id: "muse",
+        label: "Muse",
+        web: Some("https://muse.ai/"),
+        texts: Some(Channel::WhatsApp),
+    },
+    Provider {
+        id: "grok",
+        label: "Grok Bot",
+        web: None,
+        texts: None,
+    },
+    Provider {
+        id: "instinct",
+        label: "Instinct",
+        web: None,
+        texts: Some(Channel::Sms),
+    },
+    Provider {
+        id: "hark",
+        label: "Hark",
+        web: Some("https://hark.com/"),
+        texts: Some(Channel::Sms),
+    },
+    Provider {
+        id: "dots",
+        label: "Dots",
+        web: Some("https://chatgpt.com/dots"),
+        texts: Some(Channel::Sms),
+    },
+    Provider {
+        id: "other",
+        label: "Other",
+        web: None,
+        texts: None,
+    },
+];
+
+/// The provider with this id; unknown ids are treated as "other".
+pub fn provider(id: &str) -> &'static Provider {
+    PROVIDERS
+        .iter()
+        .find(|p| p.id == id)
+        .unwrap_or(&PROVIDERS[PROVIDERS.len() - 1])
+}
