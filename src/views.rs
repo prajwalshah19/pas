@@ -5,7 +5,7 @@ use crate::repo::{Entry, EntryKind};
 use crate::store::{Agent, AuditRow, DeviceCode, Org};
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 
-const STYLE: &str = ":root{--bg:#fcfbfa;--fg:#3d2b27;--muted:#8a7c78;--line:#e4dedb;--soft:#f4f1ef}*{box-sizing:border-box}html{background:var(--bg);-webkit-text-size-adjust:100%}body{font-family:ui-sans-serif,system-ui,-apple-system,\"Segoe UI\",sans-serif;color:var(--fg);background:var(--bg);max-width:52rem;margin:3rem auto;padding:0 1.25rem;line-height:1.55;font-size:16px;-webkit-font-smoothing:antialiased}h1,h2,h3{font-weight:600;letter-spacing:-.01em;line-height:1.25}h1{font-size:1.6rem;margin:0 0 1.25rem}h2{font-size:1.2rem;margin:2.5rem 0 .75rem}a,a:visited{color:var(--fg);text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:3px}a:hover{text-decoration-color:var(--fg)}hr{border:0;border-top:1px dotted var(--line);margin:1.5rem 0}nav{color:var(--muted);font-size:.95rem}nav button{font-size:.85rem;padding:.15rem .7rem;border-radius:8px}pre{white-space:pre-wrap;background:var(--soft);padding:1rem 1.25rem;border-radius:12px;font-size:.9rem;line-height:1.7}code,pre,textarea{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}code{background:var(--soft);padding:.1rem .35rem;border-radius:6px;font-size:.9em}pre code{background:none;padding:0}table{border-collapse:collapse;width:100%}td,th{padding:.6rem .75rem .6rem 0;border-bottom:1px dotted var(--line);text-align:left;vertical-align:top}th{font-weight:500;color:var(--muted);font-size:.9rem}button,input[type=submit]{font:inherit;font-weight:500;color:var(--fg);background:#fff;border:1px solid var(--line);border-radius:10px;padding:.4rem 1rem;cursor:pointer}button:hover,input[type=submit]:hover{border-color:var(--muted)}button:disabled{opacity:.45;cursor:default}input:not([type=submit]):not([type=checkbox]):not([type=radio]),select,textarea{font:inherit;color:var(--fg);background:#fff;border:1px solid var(--line);border-radius:10px;padding:.45rem .7rem;max-width:100%}textarea{width:100%;font-size:.9rem}input:focus,select:focus,textarea:focus,button:focus-visible{outline:2px solid var(--line);outline-offset:1px;border-color:var(--muted)}label{color:var(--fg)}a[data-copy]{display:inline-block;font-weight:500;text-decoration:none;color:var(--fg);background:#fff;border:1px solid var(--line);border-radius:10px;padding:.4rem 1rem}a[data-copy]:hover{border-color:var(--muted)}details summary{cursor:pointer;color:var(--muted);font-size:.95rem}details[open] summary{margin-bottom:.4rem}details form{display:inline-block;margin:0 .35rem .35rem 0}details button{font-size:.85rem;padding:.2rem .7rem;border-radius:8px}#copy-status:empty{display:none}#copy-status{color:var(--muted);font-size:.9rem}@media(max-width:640px){body{margin:1.25rem auto;font-size:15px}h1{font-size:1.35rem}nav{display:flex;align-items:center;gap:.35rem;white-space:nowrap;overflow-x:auto;scrollbar-width:none;margin:0 -1.25rem;padding:.25rem 1.25rem;-webkit-mask-image:linear-gradient(90deg,#000 85%,transparent)}nav::-webkit-scrollbar{display:none}nav form{flex:none}hr{margin:.75rem 0 1.25rem}pre{padding:.85rem 1rem;font-size:.82rem}table{display:block;overflow-x:auto}td,th{padding:.5rem .6rem .5rem 0;font-size:.9rem}input:not([type=submit]):not([type=checkbox]):not([type=radio]),select{width:100%}}details{margin:1.25rem 0}form[action$=\"/key\"],form[action$=\"/reset\"],form[action$=\"/revoke\"]{display:inline-block;margin:0 .5rem .5rem 0}[data-copy]{position:relative;padding-left:2.2rem!important}[data-copy]::before,[data-copy]::after{content:\"\";position:absolute;width:.6rem;height:.6rem;border:1.5px solid currentColor;border-radius:3px;top:50%;left:.85rem}[data-copy]::before{margin-top:-.45rem}[data-copy]::after{margin:-.25rem 0 0 .22rem;background:#fff}[data-copied]::before{display:none}[data-copied]::after{width:.35rem;height:.65rem;margin:-.42rem 0 0 .2rem;border-width:0 2px 2px 0;border-radius:0;transform:rotate(45deg);background:none}#copy-status:not([data-kind=error]){position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}.note,.ok{padding:.85rem 1.1rem;border-radius:12px;border:1px solid var(--line)}.note{background:#fbf6ec}.ok{background:#f1f6ef}";
+const STYLE: &str = ":root{--bg:#fcfbfa;--fg:#3d2b27;--muted:#8a7c78;--line:#e4dedb;--soft:#f4f1ef}*{box-sizing:border-box}html{background:var(--bg);-webkit-text-size-adjust:100%}body{font-family:ui-sans-serif,system-ui,-apple-system,\"Segoe UI\",sans-serif;color:var(--fg);background:var(--bg);max-width:52rem;margin:3rem auto;padding:0 1.25rem;line-height:1.55;font-size:16px;-webkit-font-smoothing:antialiased}h1,h2,h3{font-weight:600;letter-spacing:-.01em;line-height:1.25}h1{font-size:1.6rem;margin:0 0 1.25rem}h2{font-size:1.2rem;margin:2.5rem 0 .75rem}a,a:visited{color:var(--fg);text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:3px}a:hover{text-decoration-color:var(--fg)}hr{border:0;border-top:1px dotted var(--line);margin:1.5rem 0}nav{color:var(--muted);font-size:.95rem}nav button{font-size:.85rem;padding:.15rem .7rem;border-radius:8px}pre{white-space:pre-wrap;background:var(--soft);padding:1rem 1.25rem;border-radius:12px;font-size:.9rem;line-height:1.7}code,pre,textarea{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}code{background:var(--soft);padding:.1rem .35rem;border-radius:6px;font-size:.9em}pre code{background:none;padding:0}table{border-collapse:collapse;width:100%}td,th{padding:.6rem .75rem .6rem 0;border-bottom:1px dotted var(--line);text-align:left;vertical-align:top}th{font-weight:500;color:var(--muted);font-size:.9rem}button,input[type=submit]{font:inherit;font-weight:500;color:var(--fg);background:#fff;border:1px solid var(--line);border-radius:10px;padding:.4rem 1rem;cursor:pointer}button:hover,input[type=submit]:hover{border-color:var(--muted)}button:disabled{opacity:.45;cursor:default}input:not([type=submit]):not([type=checkbox]):not([type=radio]),select,textarea{font:inherit;color:var(--fg);background:#fff;border:1px solid var(--line);border-radius:10px;padding:.45rem .7rem;max-width:100%}textarea{width:100%;font-size:.9rem}input:focus,select:focus,textarea:focus,button:focus-visible{outline:2px solid var(--line);outline-offset:1px;border-color:var(--muted)}label{color:var(--fg)}a[data-copy]{display:inline-block;font-weight:500;text-decoration:none;color:var(--fg);background:#fff;border:1px solid var(--line);border-radius:10px;padding:.4rem 1rem}a[data-copy]:hover{border-color:var(--muted)}details summary{cursor:pointer;color:var(--muted);font-size:.95rem}details[open] summary{margin-bottom:.4rem}details form{display:inline-block;margin:0 .35rem .35rem 0}details button{font-size:.85rem;padding:.2rem .7rem;border-radius:8px}#copy-status:empty{display:none}#copy-status{color:var(--muted);font-size:.9rem}@media(max-width:640px){body{margin:1.25rem auto;font-size:15px}h1{font-size:1.35rem}nav{display:flex;align-items:center;gap:.35rem;white-space:nowrap;overflow-x:auto;scrollbar-width:none;margin:0 -1.25rem;padding:.25rem 1.25rem;-webkit-mask-image:linear-gradient(90deg,#000 85%,transparent)}nav::-webkit-scrollbar{display:none}nav form{flex:none}hr{margin:.75rem 0 1.25rem}pre{padding:.85rem 1rem;font-size:.82rem}table{display:block;overflow-x:auto}td,th{padding:.5rem .6rem .5rem 0;font-size:.9rem}input:not([type=submit]):not([type=checkbox]):not([type=radio]),select{width:100%}}details{margin:1.25rem 0}nav[aria-label=Breadcrumb]{margin-bottom:1.25rem}nav [aria-current]{color:var(--fg)}form[action$=\"/key\"],form[action$=\"/reset\"],form[action$=\"/revoke\"]{display:inline-block;margin:0 .5rem .5rem 0}[data-copy]{position:relative;padding-left:2.2rem!important}[data-copy]::before,[data-copy]::after{content:\"\";position:absolute;width:.6rem;height:.6rem;border:1.5px solid currentColor;border-radius:3px;top:50%;left:.85rem}[data-copy]::before{margin-top:-.45rem}[data-copy]::after{margin:-.25rem 0 0 .22rem;background:#fff}[data-copied]::before{display:none}[data-copied]::after{width:.35rem;height:.65rem;margin:-.42rem 0 0 .2rem;border-width:0 2px 2px 0;border-radius:0;transform:rotate(45deg);background:none}#copy-status:not([data-kind=error]){position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}.note,.ok{padding:.85rem 1.1rem;border-radius:12px;border:1px solid var(--line)}.note{background:#fbf6ec}.ok{background:#f1f6ef}";
 
 pub fn page(title: &str, body: Markup) -> Markup {
     html! {
@@ -32,6 +32,21 @@ fn admin_nav() -> Markup {
     }
 }
 
+/// Breadcrumb trail for /fs/ pages: Home · Files / a / b / c. Each part links to its folder.
+fn crumbs(path: &str) -> Markup {
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    html! {
+        nav aria-label="Breadcrumb" {
+            a href="/" { "Home" } " · " a href="/fs/" { "Files" }
+            @for (i, part) in parts.iter().enumerate() {
+                " / "
+                @if i + 1 == parts.len() { span aria-current="page" { (part) } }
+                @else { a href={ "/fs/" (parts[..=i].join("/")) "/" } { (part) } }
+            }
+        }
+    }
+}
+
 pub fn listing(path: &str, entries: &[Entry], cursor: &str) -> Markup {
     let shown = if path.is_empty() {
         "/".to_owned()
@@ -41,6 +56,7 @@ pub fn listing(path: &str, entries: &[Entry], cursor: &str) -> Markup {
     page(
         &format!("Index of {shown}"),
         html! {
+            (crumbs(path))
             h1 { "Index of " (shown) }
             pre {
                 @if !path.is_empty() { a href={ "/fs/" (parent_dir(path)) } { "../" } "\n" }
@@ -72,6 +88,7 @@ pub fn file_view(path: &str, content: &str, sha: &str, cursor: &str) -> Markup {
     page(
         path,
         html! {
+            (crumbs(path))
             p { a href={ "/fs/" (parent_dir(path)) } { "← folder" } " · " a href={ "/edit/" (path) } { "Edit" } }
             h1 { (path) }
             pre { (content) }
@@ -85,6 +102,7 @@ pub fn binary_view(path: &str, size: usize, sha: &str, cursor: &str) -> Markup {
     page(
         path,
         html! {
+            (crumbs(path))
             p { a href={ "/fs/" (parent_dir(path)) } { "← folder" } }
             h1 { (path) }
             p { "Binary file, " (size) " bytes. PAS stores it untouched and never opens or displays it." }
@@ -109,6 +127,7 @@ pub fn edit_form(v: EditView) -> Markup {
     page(
         &format!("Edit {}", v.path),
         html! {
+            (crumbs(v.path))
             p { a href={ "/fs/" (v.path) } { "← back" } }
             h1 { "Edit " (v.path) }
             @if let Some(n) = v.notice { p class="note" { (n) } }
