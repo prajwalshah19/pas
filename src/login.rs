@@ -304,7 +304,7 @@ pub async fn device_approve(
             Some(a) => a,
             None => {
                 st.store
-                    .create_agent(&p.org.id, &d.agent_name, None, None)
+                    .create_agent(&p.org.id, &d.agent_name, "other", None, None)
                     .await?
             }
         };

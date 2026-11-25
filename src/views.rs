@@ -309,10 +309,10 @@ pub fn agents_page(agents: &[Agent], csrf: &str, slug: &str) -> Markup {
             (admin_nav())
             h1 { "Agents" }
             table {
-                tr { th { "Name" } th { "Login" } th { "One-time code" } th { "Created" } th { "" } }
+                tr { th { "Name" } th { "Type" } th { "Login" } th { "One-time code" } th { "Created" } th { "" } }
                 @for a in agents {
                     tr {
-                        td { (a.name) }
+                        td { (a.name) } td { (a.provider) }
                         td { @if a.password_hash.is_some() { code { (a.name) "@" (slug) } } @else { "device only" } }
                         td { @if a.totp_secret.is_some() { "on" } @else { "off" } }
                         td { (fmt_time(a.created_at)) }
@@ -331,7 +331,12 @@ pub fn agents_page(agents: &[Agent], csrf: &str, slug: &str) -> Markup {
             h2 { "Add an agent" }
             form method="post" action="/agents" {
                 input type="hidden" name="csrf" value=(csrf);
-                p { label { "Name " input name="name" placeholder="grok" required; } }
+                p { label { "Agent type " select name="provider" required {
+                    option value="" selected disabled { "Choose a type" }
+                    option value="muse" { "Muse" } option value="grok" { "Grok Bot" }
+                    option value="instinct" { "Instinct" } option value="other" { "Other" }
+                } } }
+                p { label { "Name " input name="name" placeholder="e.g. marley" required; } }
                 p { label { input type="checkbox" name="totp"; " Require a one-time code (only if the agent's vault supports TOTP)" } }
                 p { button { "Create" } }
             }
@@ -340,6 +345,7 @@ pub fn agents_page(agents: &[Agent], csrf: &str, slug: &str) -> Markup {
 }
 
 pub struct Credentials<'a> {
+    pub provider: &'a str,
     pub username: Option<&'a str>,
     pub password: Option<&'a str>,
     pub totp_secret: Option<&'a str>,
@@ -357,21 +363,49 @@ pub fn credentials(c: Credentials) -> Markup {
             h1 { "Save these in the agent's vault now" }
             p class="note" { "They won't be shown again. Don't paste them into the agent's chat." }
             table {
-                @if let Some(u) = c.username { tr { th { "Login URL" } td { code { "/login" } } } tr { th { "Username" } td { code { (u) } } } }
-                @if let Some(p) = c.password { tr { th { "Password" } td { code { (p) } } } }
-                @if let Some(s) = c.totp_secret { tr { th { "TOTP secret" } td { code { (s) } } } }
-                @if let Some(u) = c.totp_uri { tr { th { "TOTP URI" } td { code { (u) } } } }
-                @if let Some(k) = c.api_key { tr { th { "API key" } td { code { (k) } } } }
+                @for (label, id, value) in [("Username", "username", c.username), ("Password", "password", c.password), ("TOTP secret", "totp", c.totp_secret), ("TOTP URI", "totp-uri", c.totp_uri), ("API key", "api-key", c.api_key)] {
+                    @if let Some(v) = value {
+                        tr { th { label for=(id) { (label) } } td {
+                            input id=(id) type=(if id == "username" { "text" } else { "password" }) readonly value=(v);
+                            " " button type="button" data-copy=(id) aria-label=(format!("Copy {label}")) { "Copy" }
+                        } }
+                    }
+                }
             }
             @if let Some((line, prompt)) = c.prompt {
                 h2 { "Then give the agent this" }
                 p { "After the login is in its vault, send the agent this one line. It contains no secrets." }
-                pre { (line) }
+                pre id="handoff" { (line) }
+                button type="button" data-copy="handoff" { "Copy onboarding message" }
+                @match c.provider {
+                    "muse" => { " " button type="button" data-copy="handoff" data-open-muse="true" { "Copy and open Muse" }
+                        p { "Paste the copied message in your Muse chat. Nothing is sent automatically." } }
+                    "grok" => { " " a href=(format!("grokbot://app/v1/prompt?text={}", urlencoding::encode(line))) { "Open draft in primary Grok Bot" } }
+                    "instinct" => { p { "Paste the copied message into your existing Instinct conversation." } }
+                    _ => {}
+                }
                 details {
                     summary { "Full onboarding prompt (same thing, if the agent can't open links)" }
-                    textarea rows="22" readonly { (prompt) }
+                    textarea id="full-prompt" rows="22" readonly { (prompt) }
+                    button type="button" data-copy="full-prompt" { "Copy full prompt" }
                 }
             }
+            p id="copy-status" role="status" {}
+            script { (PreEscaped(r#"document.addEventListener('click', async event => {
+                const button = event.target.closest('button[data-copy]');
+                if (!button) return;
+                const field = document.getElementById(button.dataset.copy);
+                const status = document.getElementById('copy-status');
+                try {
+                    await navigator.clipboard.writeText(field.value ?? field.textContent);
+                    if (button.dataset.openMuse) { window.location.assign('https://muse.ai/'); return; }
+                    status.textContent = (button.getAttribute('aria-label') || button.textContent).replace(/^Copy /i, '') + ' copied.';
+                } catch {
+                    if (field.select) { field.focus(); field.select(); }
+                    else { const range = document.createRange(); range.selectNodeContents(field); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(range); }
+                    status.textContent = 'Use your browser’s Copy command for the selected text.';
+                }
+            });"#)) }
             p { a href="/agents" { "Done" } }
         },
     )

@@ -376,6 +376,7 @@ pub async fn agents_page(State(st): State<Shared>, Admin(p): Admin) -> ApiResult
 
 #[derive(Deserialize)]
 pub struct NewAgentForm {
+    provider: Option<String>,
     csrf: String,
     name: String,
     totp: Option<String>,
@@ -403,6 +404,10 @@ pub async fn create_agent(
     axum::Form(f): axum::Form<NewAgentForm>,
 ) -> ApiResult<Html<String>> {
     p.check_csrf(Some(&f.csrf))?;
+    let provider = f.provider.as_deref().unwrap_or("other");
+    if !matches!(provider, "muse" | "grok" | "instinct" | "other") {
+        return Err(ApiError::Unprocessable("Unknown agent type".into()));
+    }
     let name = AgentName::parse(&f.name)?;
     if st
         .store
@@ -418,7 +423,13 @@ pub async fn create_agent(
     let username = format!("{}@{}", name.as_str(), p.org.slug);
     let (password, hash, enc, shown) = new_credentials(&st, &username, f.totp.is_some());
     st.store
-        .create_agent(&p.org.id, name.as_str(), Some(&hash), enc.as_deref())
+        .create_agent(
+            &p.org.id,
+            name.as_str(),
+            provider,
+            Some(&hash),
+            enc.as_deref(),
+        )
         .await?;
     st.store
         .audit(
@@ -433,6 +444,7 @@ pub async fn create_agent(
     let prompt = onboarding(&st, &p.org.slug, name.as_str(), SignIn::Vault);
     Ok(Html(
         views::credentials(views::Credentials {
+            provider,
             username: Some(&username),
             password: Some(&password),
             totp_secret: shown.as_ref().map(|s| s.0.as_str()),
@@ -490,6 +502,7 @@ pub async fn new_key(
     let prompt = onboarding(&st, &p.org.slug, &a.name, SignIn::ApiKey);
     Ok(Html(
         views::credentials(views::Credentials {
+            provider: &a.provider,
             username: None,
             password: None,
             totp_secret: None,
@@ -521,6 +534,7 @@ pub async fn reset_agent(
     let prompt = onboarding(&st, &p.org.slug, &a.name, SignIn::Vault);
     Ok(Html(
         views::credentials(views::Credentials {
+            provider: &a.provider,
             username: Some(&username),
             password: Some(&password),
             totp_secret: shown.as_ref().map(|s| s.0.as_str()),

@@ -62,7 +62,7 @@ async fn setup(writes_per_hour: i64) -> T {
     let hash = pas::crypto::hash_password("correct horse battery staple");
     let agent = st
         .store
-        .create_agent(&org.id, "grok", Some(&hash), None)
+        .create_agent(&org.id, "grok", "other", Some(&hash), None)
         .await
         .unwrap();
     let key = st.store.create_api_key(&agent.id, 86400).await.unwrap();
@@ -506,7 +506,7 @@ async fn totp_login() {
     let enc = pas::crypto::encrypt(&[9u8; 32], &secret);
     let hash = pas::crypto::hash_password("pw-for-instinct-0123456789");
     t.st.store
-        .create_agent(&t.org_id, "instinct", Some(&hash), Some(&enc))
+        .create_agent(&t.org_id, "instinct", "other", Some(&hash), Some(&enc))
         .await
         .unwrap();
     let form = [("content-type", "application/x-www-form-urlencoded")];
@@ -1166,14 +1166,45 @@ async fn prompts_credentials_page_and_readme_upgrade() {
         ("content-type", "application/x-www-form-urlencoded"),
     ];
     let r = t
-        .req("POST", "/agents", &form, format!("csrf={csrf}&name=muse"))
+        .req(
+            "POST",
+            "/agents",
+            &form,
+            format!("csrf={csrf}&provider=muse&name=marley"),
+        )
         .await;
     assert!(
         r.body
-            .contains("/prompts/onboard?org=dev&amp;agent=muse&amp;signin=vault"),
+            .contains("/prompts/onboard?org=dev&amp;agent=marley&amp;signin=vault"),
         "{}",
         r.body
     );
+
+    for target in ["username", "password", "handoff", "full-prompt"] {
+        assert!(r.body.contains(&format!("data-copy=\"{target}\"")));
+    }
+    assert!(!r.body.contains("Login URL"));
+    assert!(r.body.contains("id=\"password\" type=\"password\""));
+    assert!(r.body.contains("Copy and open Muse"));
+    assert!(!r.body.contains("wa.me"));
+    assert_eq!(
+        t.st.store
+            .agent_by_name(&t.org_id, "marley")
+            .await
+            .unwrap()
+            .unwrap()
+            .provider,
+        "muse"
+    );
+    let r = t
+        .req(
+            "POST",
+            "/agents",
+            &form,
+            format!("csrf={csrf}&provider=other&name=muse"),
+        )
+        .await;
+    assert!(!r.body.contains("Copy and open Muse"));
 
     // Import context page.
     let r = t

@@ -40,6 +40,7 @@ pub struct Agent {
     pub id: String,
     pub org_id: String,
     pub name: String,
+    pub provider: String,
     pub password_hash: Option<String>,
     pub totp_secret: Option<Vec<u8>>,
     pub last_bundle_cursor: Option<String>,
@@ -211,14 +212,16 @@ impl Store {
         &self,
         org_id: &str,
         name: &str,
+        provider: &str,
         password_hash: Option<&str>,
         totp: Option<&[u8]>,
     ) -> sqlx::Result<Agent> {
         let id = new_id("agt");
-        sqlx::query("insert into agents (id, org_id, name, password_hash, totp_secret, created_at) values (?,?,?,?,?,?)")
+        sqlx::query("insert into agents (id, org_id, name, provider, password_hash, totp_secret, created_at) values (?,?,?,?,?,?,?)")
             .bind(&id)
             .bind(org_id)
             .bind(name)
+            .bind(provider)
             .bind(password_hash)
             .bind(totp)
             .bind(now())
