@@ -132,3 +132,76 @@ pub fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
         .map(str::to_owned)
 }
+
+/// Browsers (form posts, links) get errors as a readable page instead of raw JSON or text.
+/// API clients (`Accept: application/json`, `?format=json`, curl's `*/*`) keep the body as is.
+/// Covers `ApiError`s and axum's own rejections (bad form, wrong method, body too large).
+pub async fn html_errors(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let browser = negotiate(req.headers(), None) == Fmt::Html
+        && !req.uri().query().is_some_and(|q| q.contains("format=json"));
+    let back = back_link(req.method(), req.uri().path());
+    let resp = next.run(req).await;
+    let status = resp.status();
+    if !browser || !(status.is_client_error() || status.is_server_error()) {
+        return resp;
+    }
+    let ctype = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if ctype.starts_with("text/html") || ctype.starts_with("application/octet-stream") {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let bytes = axum::body::to_bytes(body, 64 * 1024)
+        .await
+        .unwrap_or_default();
+    let (code, message) = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(v) if v["error"].is_object() => (
+            v["error"]["code"].as_str().unwrap_or("error").to_owned(),
+            v["error"]["message"].as_str().unwrap_or("").to_owned(),
+        ),
+        _ => (
+            "error".to_owned(),
+            String::from_utf8_lossy(&bytes).trim().to_owned(),
+        ),
+    };
+    let message = if message.is_empty() {
+        status
+            .canonical_reason()
+            .unwrap_or("Something went wrong")
+            .to_owned()
+    } else {
+        message
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    // A lapsed session on a form post: send them to sign in rather than back to the form.
+    let back = if status == StatusCode::UNAUTHORIZED {
+        "/login".to_owned()
+    } else {
+        back
+    };
+    let page = crate::views::error_page(status.as_u16(), &code, &message, &back);
+    (parts, Html(page.into_string())).into_response()
+}
+
+/// Where "Back" goes after a failed request: the page whose form posted here.
+fn back_link(method: &axum::http::Method, path: &str) -> String {
+    if path.starts_with("/agents") {
+        return "/agents".into();
+    }
+    if let Some(p) = path.strip_prefix("/fs/")
+        && *method != axum::http::Method::GET
+    {
+        return format!("/edit/{p}");
+    }
+    match path {
+        "/login" | "/device/approve" | "/bundle" | "/paste" | "/import" | "/audit" => path.into(),
+        _ => "/".into(),
+    }
+}

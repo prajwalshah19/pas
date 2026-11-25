@@ -516,3 +516,16 @@ pub fn message(title: &str, msg: &str) -> Markup {
         html! { h1 { (title) } p { (msg) } p { a href="/" { "Home" } } },
     )
 }
+
+/// A failed request, shown to a browser. Keeps the stable `code` visible for browser agents.
+pub fn error_page(status: u16, code: &str, message: &str, back: &str) -> Markup {
+    page(
+        "Error",
+        html! {
+            h1 { "Something went wrong" }
+            p.note { (message) }
+            p { small { "HTTP " (status) " · " code { (code) } } }
+            p { a href=(back) { "← Back" } " · " a href="/" { "Home" } }
+        },
+    )
+}

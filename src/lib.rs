@@ -27,6 +27,7 @@ use axum::routing::{get, post};
 use serde_json::json;
 use state::Shared;
 use std::time::Duration;
+use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
@@ -94,6 +95,16 @@ pub fn router(st: Shared) -> Router {
         .route("/audit", get(admin::audit))
         .route("/webhooks/github", post(webhooks::github))
         .layer(DefaultBodyLimit::max(300 * 1024))
+        // A handler panic becomes a normal 500 instead of a dropped connection.
+        .layer(CatchPanicLayer::custom(|_: Box<dyn std::any::Any + Send>| {
+            axum::response::IntoResponse::into_response(error::ApiError::internal("handler panicked"))
+        }))
+        .layer(TimeoutLayer::with_status_code(
+            axum::http::StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(90),
+        ))
+        // Outside the panic and timeout layers so their errors also become pages for browsers.
+        .layer(axum::middleware::from_fn(web::html_errors))
         // Nothing PAS serves is ever sniffed or rendered as something else, framed, or
         // allowed to run script; pages are plain HTML with inline styles only.
         .layer(SetResponseHeaderLayer::overriding(
@@ -109,10 +120,6 @@ pub fn router(st: Shared) -> Router {
         .layer(SetResponseHeaderLayer::if_not_present(
             header::REFERRER_POLICY,
             HeaderValue::from_static("no-referrer"),
-        ))
-        .layer(TimeoutLayer::with_status_code(
-            axum::http::StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(90),
         ))
         .layer(TraceLayer::new_for_http())
         .with_state(st)
