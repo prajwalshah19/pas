@@ -24,6 +24,40 @@ pub struct GitHubConfig {
     pub template_repo: String,
 }
 
+/// Who may sign in as an admin (and so create an org on this instance).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Allowed {
+    /// `PAS_ALLOWED_USERS` unset: any GitHub user. Fine for a shared instance; a personal
+    /// instance should set the list.
+    Anyone,
+    /// `PAS_ALLOWED_USERS=*`: explicitly open.
+    Open,
+    /// Lowercased GitHub logins.
+    Users(Vec<String>),
+}
+
+impl Allowed {
+    pub fn parse(v: Option<&str>) -> Self {
+        match v.map(str::trim) {
+            None | Some("") => Allowed::Anyone,
+            Some("*") => Allowed::Open,
+            Some(list) => Allowed::Users(
+                list.split([',', ' '])
+                    .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            ),
+        }
+    }
+
+    pub fn permits(&self, login: &str) -> bool {
+        match self {
+            Allowed::Anyone | Allowed::Open => true,
+            Allowed::Users(u) => u.iter().any(|x| x.eq_ignore_ascii_case(login)),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub base_url: String,
@@ -32,6 +66,7 @@ pub struct Config {
     pub secret_key: [u8; 32],
     pub backend: BackendKind,
     pub github: Option<GitHubConfig>,
+    pub allowed: Allowed,
     pub writes_per_hour: i64,
     /// Enables `/auth/dev`, an admin sign-in without GitHub. Only allowed with the memory backend.
     pub dev_login: bool,
@@ -110,6 +145,7 @@ impl Config {
             secret_key,
             backend,
             github,
+            allowed: Allowed::parse(get("PAS_ALLOWED_USERS").as_deref()),
             writes_per_hour: get("PAS_WRITES_PER_HOUR")
                 .map(|v| {
                     v.parse()
@@ -119,5 +155,20 @@ impl Config {
                 .unwrap_or(60),
             dev_login,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowed_users() {
+        assert_eq!(Allowed::parse(None), Allowed::Anyone);
+        assert_eq!(Allowed::parse(Some("  ")), Allowed::Anyone);
+        assert_eq!(Allowed::parse(Some("*")), Allowed::Open);
+        let a = Allowed::parse(Some("Alice, @bob"));
+        assert!(a.permits("alice") && a.permits("BOB") && !a.permits("eve"));
+        assert!(Allowed::Anyone.permits("eve") && Allowed::Open.permits("eve"));
     }
 }

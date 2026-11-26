@@ -114,6 +114,13 @@ pub async fn github_callback(
         .await
         .map_err(ApiError::Forbidden)?;
     let user = gh.user(&token).await.map_err(ApiError::internal)?;
+    if !st.cfg.allowed.permits(&user.login) {
+        tracing::warn!(login = %user.login, "sign-in refused: not in PAS_ALLOWED_USERS");
+        return Err(ApiError::Forbidden(format!(
+            "{} isn't allowed to sign in to this PAS instance; its operator lists who may in PAS_ALLOWED_USERS",
+            user.login
+        )));
+    }
     let org = match st.store.org_by_admin(user.id).await? {
         Some(o) => o,
         None => {

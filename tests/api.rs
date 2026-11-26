@@ -51,6 +51,7 @@ async fn setup(writes_per_hour: i64) -> T {
         secret_key: [9u8; 32],
         backend: BackendKind::Memory,
         github: None,
+        allowed: pas::config::Allowed::Anyone,
         writes_per_hour,
         dev_login: true,
     };
