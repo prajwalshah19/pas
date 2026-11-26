@@ -27,7 +27,10 @@ services:
     profiles: [tls]
     image: caddy:2
     restart: unless-stopped
-    command: caddy reverse-proxy --from ${PAS_DOMAIN:?set PAS_DOMAIN} --to pas:8080
+    # Checked when Caddy starts, not by Compose: a `:?` here would break plain `docker compose up`.
+    environment:
+      PAS_DOMAIN: ${PAS_DOMAIN:-}
+    command: ["sh", "-c", 'test -n "$$PAS_DOMAIN" || { echo "set PAS_DOMAIN" >&2; exit 1; }; exec caddy reverse-proxy --from "$$PAS_DOMAIN" --to pas:8080']
     ports:
       - "80:80"
       - "443:443"
