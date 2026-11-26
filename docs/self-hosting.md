@@ -18,12 +18,15 @@ Run exactly one instance per volume: SQLite isn't shared between replicas.
 
 ## Where to run it
 
+Docker Compose has been run locally. The Fly.io, Render, and Railway configs are written to each
+platform's docs but **untested**: expect to adjust them on a first deploy.
+
 | Target | Fits? | Notes |
 | --- | --- | --- |
 | Docker Compose on any VM (DigitalOcean Droplet, Hetzner, OCI, a home server) | Yes | Cheapest and simplest. `--profile tls` adds Caddy with Let's Encrypt. |
-| Fly.io | Yes | `fly.toml` included. Volume + always-on machine. |
-| Render | Yes | `render.yaml` Blueprint and Deploy button. Needs a paid instance for the disk. |
-| Railway | Yes | `railway.json` included. Add a volume and `RAILWAY_RUN_UID=0` (below). |
+| Fly.io | Yes (untested) | `fly.toml` included. Volume + always-on machine. |
+| Render | Yes (untested) | `render.yaml` Blueprint and Deploy button. Needs a paid instance for the disk. |
+| Railway | Yes (untested) | `railway.json` included. Add a volume and `RAILWAY_RUN_UID=0` (below). |
 | Vercel | No | Vercel runs containers as request-driven Functions that scale to zero, with a read-only filesystem and no volumes. PAS needs a durable SQLite file and an always-on process (hourly purge, daily backup). Running it there would mean moving identity to an external database. |
 | DigitalOcean App Platform | No | No volumes: the SQLite file is lost on every deploy. Use a Droplet with Compose instead. |
 
@@ -89,6 +92,8 @@ The container runs read-only, without capabilities, as uid 65532.
 
 ## Fly.io
 
+Untested so far: this config hasn't been deployed end to end yet.
+
 ```sh
 fly launch --copy-config --no-deploy --name <app>   # from a clone of this repo
 fly volumes create pas_data --size 1
@@ -101,12 +106,16 @@ uid 65532 from the start.
 
 ## Render
 
+Untested so far: this config hasn't been deployed end to end yet.
+
 Click **Deploy to Render** in the README (or New → Blueprint on a fork). Enter
 `PAS_ALLOWED_USERS` when asked. The Blueprint uses the `starter` plan, because Render disks
 need a paid instance. Render mounts the disk as root, so the Blueprint sets `PAS_USER=root`:
 the container starts as root, hands `/data` to uid 65532, and drops to it before serving.
 
 ## Railway
+
+Untested so far: this config hasn't been deployed end to end yet.
 
 From a fork or the template: New Project → Deploy from GitHub repo. Then on the service:
 

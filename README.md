@@ -17,7 +17,8 @@ own vault; they never get GitHub credentials.
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/prajwalshah19/pas)
 
-Also: Docker Compose on any VM, Fly.io (`fly.toml`), and Railway (`railway.json`). Vercel and
+Also: Docker Compose on any VM, Fly.io (`fly.toml`), and Railway (`railway.json`). The Render,
+Fly.io, and Railway configs are untested so far. Vercel and
 DigitalOcean App Platform don't fit (no persistent volume). Full guide:
 [`docs/self-hosting.md`](docs/self-hosting.md).
 
