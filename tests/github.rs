@@ -278,3 +278,111 @@ async fn binary_files_are_uploaded_as_base64_blobs() {
         other => panic!("{other:?}"),
     }
 }
+
+#[tokio::test]
+async fn initialize_empty_repo_creates_main() {
+    let server = MockServer::start().await;
+    mock_token(&server, 1).await;
+    // Empty repo: refs answer 409 until the first commit, then main exists only if the
+    // account's default branch is main. Here it isn't, so PAS creates main itself.
+    Mock::given(method("GET"))
+        .and(path("/repos/o/memory/git/ref/heads/main"))
+        .respond_with(
+            ResponseTemplate::new(409)
+                .set_body_json(json!({ "message": "Git Repository is empty." })),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/memory/git/ref/heads/main"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({ "message": "Not Found" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/repos/o/memory/contents/README.md"))
+        .and(body_partial_json(
+            json!({ "content": "IyBQQVMK", "author": { "name": "pas" } }),
+        ))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_json(json!({ "commit": { "sha": "c1" } })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/o/memory/git/refs"))
+        .and(body_partial_json(
+            json!({ "ref": "refs/heads/main", "sha": "c1" }),
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "ref": "refs/heads/main" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let first = Change {
+        path: "README.md".into(),
+        content: Some(b"# PAS\n".to_vec()),
+    };
+    let author = Author {
+        name: "pas".into(),
+        email: "pas@agents.pas.test".into(),
+    };
+    assert!(
+        gh(&server)
+            .initialize(&repo(), &first, &author, "start")
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn initialize_skips_repo_with_main() {
+    let server = MockServer::start().await;
+    mock_token(&server, 1).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/memory/git/ref/heads/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "object": { "sha": "h" } })))
+        .mount(&server)
+        .await;
+    let first = Change {
+        path: "README.md".into(),
+        content: Some(b"x".to_vec()),
+    };
+    let author = Author {
+        name: "pas".into(),
+        email: "pas@agents.pas.test".into(),
+    };
+    assert!(
+        !gh(&server)
+            .initialize(&repo(), &first, &author, "start")
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn manifest_conversion_returns_credentials_and_owner() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/app-manifests/abc123/conversions"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 77, "slug": "pas-alice", "client_id": "Iv1.x", "client_secret": "cs",
+            "webhook_secret": "wh", "pem": "-----BEGIN RSA PRIVATE KEY-----\n...",
+            "owner": { "login": "alice" }, "name": "PAS alice"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (creds, owner) = pas::repo::github::convert_manifest(&server.uri(), "abc123")
+        .await
+        .unwrap();
+    assert_eq!(
+        (creds.id, creds.slug.as_str(), owner.as_str()),
+        (77, "pas-alice", "alice")
+    );
+    assert!(
+        pas::repo::github::convert_manifest(&server.uri(), "../x")
+            .await
+            .is_err()
+    );
+}

@@ -44,7 +44,8 @@ pub fn now() -> i64 {
 async fn healthz(State(st): State<Shared>) -> axum::Json<serde_json::Value> {
     axum::Json(json!({
         "ok": st.store.ping().await,
-        "backend": if st.github.is_some() { "github" } else { "memory" },
+        "backend": if st.github_slot.is_some() { "github" } else { "memory" },
+        "setup_pending": st.needs_app_setup(),
         "backend_last_ok": st.backend.last_ok(),
     }))
 }
@@ -87,6 +88,8 @@ pub fn router(st: Shared) -> Router {
         .route("/auth/github/callback", get(admin::github_callback))
         .route("/auth/dev", get(admin::dev_login))
         .route("/setup", get(admin::setup))
+        .route("/setup/github-app", get(admin::app_setup_page))
+        .route("/setup/github-app/callback", get(admin::app_setup_callback))
         .route("/setup/installed", get(admin::setup_installed))
         .route("/setup/readme", post(admin::upgrade_readme))
         .route("/import", get(admin::import_page))

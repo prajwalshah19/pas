@@ -1334,6 +1334,7 @@ dependencies = [
  "hmac",
  "http-body-util",
  "jsonwebtoken",
+ "libc",
  "maud",
  "rand 0.8.8",
  "regex",

@@ -44,6 +44,9 @@ sha1 = "0.10"
 serde_urlencoded = "0.7"
 regex = "1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

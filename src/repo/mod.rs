@@ -176,6 +176,17 @@ pub trait RepoBackend: Send + Sync {
         author: &Author,
         message: &str,
     ) -> RepoResult<CommitOutcome>;
+    /// If the repo has no commits yet, creates `main` with `first` and returns `true`.
+    /// Returns `false` when `main` already exists. Backends without empty repos keep the default.
+    async fn initialize(
+        &self,
+        _r: &RepoRef,
+        _first: &Change,
+        _author: &Author,
+        _message: &str,
+    ) -> RepoResult<bool> {
+        Ok(false)
+    }
     /// Forget cached state for a repo (on a `push` webhook).
     fn invalidate(&self, _repo_id: i64) {}
     /// Unix time of the last successful backend call, for `/healthz`.

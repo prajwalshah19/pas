@@ -1,0 +1,40 @@
+# Self-host PAS with Docker Compose.
+#   cp .env.example .env    # set PAS_BASE_URL and PAS_ALLOWED_USERS
+#   docker compose up -d                       # PAS on :8080, behind your own TLS proxy
+#   PAS_DOMAIN=pas.example.com docker compose --profile tls up -d   # or with Caddy + Let's Encrypt
+# Then open PAS_BASE_URL and follow first-run setup. See docs/self-hosting.md.
+services:
+  pas:
+    # Builds from source by default; set PAS_IMAGE=ghcr.io/prajwalshah19/pas:latest to pull the published image.
+    image: ${PAS_IMAGE:-pas:local}
+    build: .
+    container_name: pas
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "${PAS_PORT:-8080}:8080"
+    volumes:
+      - pas-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+
+  caddy:
+    profiles: [tls]
+    image: caddy:2
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${PAS_DOMAIN:?set PAS_DOMAIN} --to pas:8080
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy-data:/data
+    depends_on: [pas]
+
+volumes:
+  pas-data:
+  caddy-data:
