@@ -1,0 +1,56 @@
+[package]
+name = "pas"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "PAS relay: a user-owned memory for personal agents, stored in the user's GitHub repo"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "pas"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["macros"] }
+axum-extra = { version = "0.10", features = ["cookie"] }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["trace", "limit", "timeout", "set-header", "catch-panic"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+jsonwebtoken = "9"
+argon2 = "0.5"
+sha2 = "0.10"
+hmac = "0.12"
+subtle = "2"
+aes-gcm = "0.10"
+rand = "0.8"
+base64 = "0.22"
+hex = "0.4"
+maud = "0.27"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+async-trait = "0.1"
+urlencoding = "2"
+bs58 = "0.5"
+similar = "2"
+time = "0.3"
+sha1 = "0.10"
+serde_urlencoded = "0.7"
+regex = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+wiremock = "0.6"
+
+[profile.release]
+strip = true
+lto = "thin"

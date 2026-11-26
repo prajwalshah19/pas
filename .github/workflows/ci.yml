@@ -1,0 +1,77 @@
+# CI on every push and PR; optional CD on main via Tailscale + SSH.
+# Deploy runs only when the repo variable DEPLOY_ENABLED is "true" and these are set:
+#   Variables: DEPLOY_HOST, DEPLOY_HOST_KEY, DEPLOY_HEALTHZ_URL
+#   Secrets:   TS_OAUTH_CLIENT_ID, TS_OAUTH_SECRET, SSH_KEY
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  deploy:
+    needs: check
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-pas
+      cancel-in-progress: false
+    env:
+      DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+      DEPLOY_HOST_KEY: ${{ vars.DEPLOY_HOST_KEY }}
+      DEPLOY_HEALTHZ_URL: ${{ vars.DEPLOY_HEALTHZ_URL }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          ping: ${{ env.DEPLOY_HOST }}
+
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.SSH_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+          printf '%s %s\n' "$DEPLOY_HOST" "$DEPLOY_HOST_KEY" > ~/.ssh/known_hosts
+
+      - name: Sync source
+        run: |
+          rsync -az --delete --exclude=target/ --exclude=.git/ --exclude='*.db*' --exclude=.env \
+            ./ "ubuntu@$DEPLOY_HOST:/home/ubuntu/pas/src/"
+
+      - name: Build, restart, wait for healthy
+        run: |
+          ssh "ubuntu@$DEPLOY_HOST" 'set -e
+            cd /home/ubuntu/pas
+            docker compose up -d --build
+            for i in $(seq 1 45); do
+              [ "$(docker inspect -f "{{.State.Health.Status}}" pas)" = healthy ] && { echo "PAS is healthy"; exit 0; }
+              sleep 2
+            done
+            docker logs --tail 50 pas; exit 1'
+
+      - run: curl -fsS "$DEPLOY_HEALTHZ_URL"
