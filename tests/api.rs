@@ -1344,6 +1344,27 @@ async fn prompts_credentials_page_and_readme_upgrade() {
         .await;
     assert_eq!(r.status, 422);
 
+    // Agents page shows each agent's first and last successful sync.
+    let list = t.req("GET", "/agents", &[("cookie", &admin)], "").await;
+    assert!(
+        list.body.contains("Last sync") && list.body.contains("never"),
+        "{}",
+        list.body
+    );
+    t.st.store
+        .audit(&t.org_id, "agent:marley", "changes", None, 200, Some("abc"))
+        .await;
+    t.st.store
+        .audit(&t.org_id, "agent:marley", "changes", None, 500, None)
+        .await;
+    let syncs = t.st.store.sync_times(&t.org_id).await.unwrap();
+    let (first, last) = syncs["marley"];
+    assert!(first <= last);
+    let list = t.req("GET", "/agents", &[("cookie", &admin)], "").await;
+    assert!(list.body.contains("just now"), "{}", list.body);
+    assert_eq!(pas::views::ago(59), "just now");
+    assert_eq!(pas::views::ago(3 * 3600 + 5), "3 h ago");
+
     // Import context page.
     let r = t
         .req("GET", "/import?source=my+Drive", &[("cookie", &admin)], "")

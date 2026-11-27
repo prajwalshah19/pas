@@ -342,7 +342,26 @@ pub fn import_page(source: Option<&str>, result: Option<(&str, &str)>) -> Markup
     )
 }
 
-pub fn agents_page(agents: &[Agent], csrf: &str, slug: &str) -> Markup {
+/// Agents sync every 30–60 minutes; past this, the Agents page marks the last sync late.
+const SYNC_LATE_SECS: i64 = 2 * 3600;
+
+/// "just now", "12 min ago", "3 h ago", "2 d ago".
+pub fn ago(secs: i64) -> String {
+    match secs.max(0) {
+        s if s < 60 => "just now".into(),
+        s if s < 3600 => format!("{} min ago", s / 60),
+        s if s < 86_400 => format!("{} h ago", s / 3600),
+        s => format!("{} d ago", s / 86_400),
+    }
+}
+
+pub fn agents_page(
+    agents: &[Agent],
+    syncs: &std::collections::HashMap<String, (i64, i64)>,
+    now: i64,
+    csrf: &str,
+    slug: &str,
+) -> Markup {
     page(
         "Agents",
         Some("/"),
@@ -350,13 +369,23 @@ pub fn agents_page(agents: &[Agent], csrf: &str, slug: &str) -> Markup {
         html! {
             h1 { "Agents" }
             table {
-                tr { th { "Name" } th { "Type" } th { "Login" } th { "TOTP" } th { "Created" } }
+                tr { th { "Name" } th { "Type" } th { "Login" } th { "TOTP" } th { "First sync" } th { "Last sync" } th { "Created" } }
                 @for a in agents {
                     tr {
                         td { (a.name) @if a.revoked_at.is_some() { " (revoked)" } }
                         td { (crate::types::provider(&a.provider).label) }
                         td { @if a.password_hash.is_some() { code { (a.name) "@" (slug) } } @else { "device only" } }
                         td { @if a.totp_secret.is_some() { "on" } @else { "off" } }
+                        @match syncs.get(&a.name) {
+                            Some((first, last)) => {
+                                td title=(fmt_time(*first)) { (fmt_time(*first).get(..10).unwrap_or("")) }
+                                td title=(fmt_time(*last)) {
+                                    (ago(now - last))
+                                    @if a.revoked_at.is_none() && now - last > SYNC_LATE_SECS { " · late" }
+                                }
+                            }
+                            None => { td { "never" } td { "—" } }
+                        }
                         td {
                             div style="display:flex;align-items:flex-start;justify-content:space-between;gap:1em" {
                                 span { (fmt_time(a.created_at)) }

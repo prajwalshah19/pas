@@ -635,6 +635,22 @@ impl Store {
         }
     }
 
+    /// Each agent's first and last successful sync (`GET /changes`), keyed by agent name.
+    pub async fn sync_times(
+        &self,
+        org_id: &str,
+    ) -> sqlx::Result<std::collections::HashMap<String, (i64, i64)>> {
+        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            "select substr(actor, 7), min(at), max(at) from audit \
+             where org_id = ? and action = 'changes' and status = 200 and actor like 'agent:%' \
+             group by actor",
+        )
+        .bind(org_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|(n, f, l)| (n, (f, l))).collect())
+    }
+
     pub async fn audit_rows(
         &self,
         org_id: &str,

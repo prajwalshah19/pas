@@ -377,7 +377,14 @@ pub async fn setup(State(st): State<Shared>, Admin(p): Admin) -> ApiResult<Html<
 pub async fn agents_page(State(st): State<Shared>, Admin(p): Admin) -> ApiResult<Html<String>> {
     let agents = st.store.agents(&p.org.id).await?;
     Ok(Html(
-        views::agents_page(&agents, p.csrf.as_deref().unwrap_or(""), &p.org.slug).into_string(),
+        views::agents_page(
+            &agents,
+            &st.store.sync_times(&p.org.id).await?,
+            crate::now(),
+            p.csrf.as_deref().unwrap_or(""),
+            &p.org.slug,
+        )
+        .into_string(),
     ))
 }
 
