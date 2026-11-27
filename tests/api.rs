@@ -244,11 +244,42 @@ async fn agent_reads_writes_and_syncs() {
     let r = t.api("GET", "/changes", &[], "").await;
     assert!(r.body.contains("A README.md") && r.body.contains("A people/mom.md"));
 
-    // move, then delete
+    // move, then delete: high-impact agent actions wait for owner review, then land on approval
+    let admin = t.admin_cookie().await;
     let r = t
         .api("POST", "/fs/people/mom.md?mv=people/mother.md", &[], "")
         .await;
-    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.status, 202, "{}", r.body);
+    let mv_rev = r.json()["review_id"].as_str().unwrap().to_owned();
+    assert_eq!(r.json()["status"], "pending_review");
+    // Nothing changed on main until owner approves.
+    assert_eq!(t.api("GET", "/fs/people/mom.md", &[], "").await.status, 200);
+    assert_eq!(
+        t.api("GET", "/fs/people/mother.md", &[], "").await.status,
+        404
+    );
+    let rev_page = t
+        .req(
+            "GET",
+            &format!("/reviews/{mv_rev}"),
+            &[("cookie", &admin)],
+            "",
+        )
+        .await;
+    assert_eq!(rev_page.status, 200);
+    let csrf = csrf_from(&rev_page.body);
+    let approve_r = t
+        .req(
+            "POST",
+            &format!("/reviews/{mv_rev}/approve"),
+            &[
+                ("cookie", &admin),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!("csrf={csrf}"),
+        )
+        .await;
+    assert_eq!(approve_r.status, 303, "{}", approve_r.body);
     assert_eq!(t.api("GET", "/fs/people/mom.md", &[], "").await.status, 404);
     let r = t.api("GET", &format!("/changes?since={c1}"), &[], "").await;
     assert!(
@@ -257,7 +288,20 @@ async fn agent_reads_writes_and_syncs() {
         r.body
     );
     let r = t.api("DELETE", "/fs/people/mother.md", &[], "").await;
-    assert_eq!(r.status, 200);
+    assert_eq!(r.status, 202, "{}", r.body);
+    let del_rev = r.json()["review_id"].as_str().unwrap().to_owned();
+    let del_approve = t
+        .req(
+            "POST",
+            &format!("/reviews/{del_rev}/approve"),
+            &[
+                ("cookie", &admin),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!("csrf={csrf}"),
+        )
+        .await;
+    assert_eq!(del_approve.status, 303, "{}", del_approve.body);
     assert_eq!(
         t.api("DELETE", "/fs/people/mother.md", &[], "")
             .await
@@ -1117,9 +1161,40 @@ async fn batch_writes_are_one_atomic_commit() {
         422
     );
     let body = serde_json::json!({ "deletes": [{ "path": "sources/drive/MANIFEST.md" }] });
+    let r = t.api("POST", "/batch", &[], body.to_string()).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let rev_id = r.json()["review_id"].as_str().unwrap().to_owned();
+    // Still present until owner approves.
     assert_eq!(
-        t.api("POST", "/batch", &[], body.to_string()).await.status,
+        t.api("GET", "/fs/sources/drive/MANIFEST.md", &[], "")
+            .await
+            .status,
         200
+    );
+    let admin = t.admin_cookie().await;
+    let csrf = csrf_from(
+        &t.req(
+            "GET",
+            &format!("/reviews/{rev_id}"),
+            &[("cookie", &admin)],
+            "",
+        )
+        .await
+        .body,
+    );
+    assert_eq!(
+        t.req(
+            "POST",
+            &format!("/reviews/{rev_id}/approve"),
+            &[
+                ("cookie", &admin),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!("csrf={csrf}"),
+        )
+        .await
+        .status,
+        303
     );
     assert_eq!(
         t.api("GET", "/fs/sources/drive/MANIFEST.md", &[], "")
@@ -1393,4 +1468,944 @@ async fn prompts_credentials_page_and_readme_upgrade() {
         .await;
     assert!(r.body.contains("README is current"), "{}", r.body);
     assert!(t.mem.commit_count(1) <= before + 1);
+}
+
+#[tokio::test]
+async fn owner_only_root_instruction_files() {
+    let t = setup(1000).await;
+    // Seed a note for move tests.
+    assert_eq!(
+        t.api("PUT", "/fs/notes/a.md", &[], "hello\n").await.status,
+        201
+    );
+
+    // Agent cannot overwrite, create, delete, or move to/from root README.md or AGENTS.md.
+    for (method, uri, body) in [
+        ("PUT", "/fs/README.md", "hijack\n"),
+        ("PUT", "/fs/AGENTS.md", "hijack\n"),
+        ("PUT", "/fs/readme.md", "hijack\n"),
+        ("PUT", "/fs/agents.md", "hijack\n"),
+        ("DELETE", "/fs/README.md", ""),
+        ("DELETE", "/fs/AGENTS.md", ""),
+        ("POST", "/fs/README.md?mv=notes/stolen.md", ""),
+        ("POST", "/fs/AGENTS.md?mv=notes/stolen.md", ""),
+        ("POST", "/fs/notes/a.md?mv=README.md", ""),
+        ("POST", "/fs/notes/a.md?mv=AGENTS.md", ""),
+    ] {
+        let r = t.api(method, uri, &[], body).await;
+        assert_eq!(r.status, 403, "{method} {uri}: {}", r.body);
+    }
+
+    // Browser agent cannot open /edit/README.md or /edit/AGENTS.md.
+    let login = t
+        .req(
+            "POST",
+            "/login",
+            &[("content-type", "application/x-www-form-urlencoded")],
+            "username=grok%40dev&password=correct+horse+battery+staple",
+        )
+        .await;
+    assert_eq!(login.status, 200);
+    let agent_cookie = login.cookie();
+    assert_eq!(
+        t.req("GET", "/edit/README.md", &[("cookie", &agent_cookie)], "")
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        t.req("GET", "/edit/AGENTS.md", &[("cookie", &agent_cookie)], "")
+            .await
+            .status,
+        403
+    );
+
+    // Mixed batch containing a normal file + root README.md/AGENTS.md fails atomically with 403
+    // and leaves no partial write and no pending review.
+    let batch = serde_json::json!({
+        "writes": [
+            { "path": "notes/should-not-land.md", "content": "nope\n" },
+            { "path": "AGENTS.md", "content": "new rules\n" }
+        ]
+    });
+    assert_eq!(
+        t.api("POST", "/batch", &[], batch.to_string()).await.status,
+        403
+    );
+    let batch_del = serde_json::json!({
+        "writes": [{ "path": "notes/should-not-land.md", "content": "nope\n" }],
+        "deletes": [{ "path": "README.md" }]
+    });
+    assert_eq!(
+        t.api("POST", "/batch", &[], batch_del.to_string())
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        t.api("GET", "/fs/notes/should-not-land.md", &[], "")
+            .await
+            .status,
+        404
+    );
+    assert_eq!(t.st.store.pending_review_count(&t.org_id).await.unwrap(), 0);
+
+    // Nested area README.md files remain writable directly by agents.
+    let r = t
+        .api("PUT", "/fs/people/README.md", &[], "# People\n- Mom\n")
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = t
+        .api(
+            "PUT",
+            "/fs/sources/google-drive/README.md",
+            &[],
+            "# Drive hub\n",
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+
+    // Owner can edit root README.md and AGENTS.md directly.
+    let admin = t.admin_cookie().await;
+    let edit_page = t
+        .req("GET", "/edit/AGENTS.md", &[("cookie", &admin)], "")
+        .await;
+    assert_eq!(edit_page.status, 200);
+    let csrf = csrf_from(&edit_page.body);
+    let save = t
+        .req(
+            "POST",
+            "/fs/AGENTS.md",
+            &[
+                ("cookie", &admin),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!("_method=PUT&content=%23+Owner+rules%0A&if_match=&csrf={csrf}"),
+        )
+        .await;
+    assert_eq!(save.status, 303, "{}", save.body);
+    assert_eq!(
+        t.api("GET", "/fs/AGENTS.md", &[], "").await.body,
+        "# Owner rules\n"
+    );
+}
+
+#[tokio::test]
+async fn selective_owner_review_queue_and_lifecycle() {
+    let t = setup(1000).await;
+    let admin = t.admin_cookie().await;
+    let c0 = t.api("GET", "/fs/", &[], "").await.header("x-cursor");
+
+    // Second agent to verify review status isolation.
+    let muse =
+        t.st.store
+            .create_agent(&t.org_id, "muse", "muse", None, None)
+            .await
+            .unwrap();
+    let muse_key = t.st.store.create_api_key(&muse.id, 86400).await.unwrap();
+    let muse_auth = format!("Bearer {muse_key}");
+
+    // 1. Brand-new file under preferences/ triggers review (protected path beats "new file").
+    let r = t
+        .api(
+            "PUT",
+            "/fs/preferences/coffee.md",
+            &[("idempotency-key", "pref-1")],
+            "Oat cortado\n",
+        )
+        .await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["status"], "pending_review");
+    let rev_pref = j["review_id"].as_str().unwrap().to_owned();
+    let status_url = j["status_url"].as_str().unwrap().to_owned();
+
+    // Idempotent replay returns the exact same review_id without creating a duplicate.
+    let r_dup = t
+        .api(
+            "PUT",
+            "/fs/preferences/coffee.md",
+            &[("idempotency-key", "pref-1")],
+            "Oat cortado\n",
+        )
+        .await;
+    assert_eq!(r_dup.status, 202);
+    assert_eq!(r_dup.json()["review_id"], rev_pref);
+    assert_eq!(t.st.store.pending_review_count(&t.org_id).await.unwrap(), 1);
+    // Same key with different payload is rejected.
+    assert_eq!(
+        t.api(
+            "PUT",
+            "/fs/preferences/coffee.md",
+            &[("idempotency-key", "pref-1")],
+            "Espresso\n",
+        )
+        .await
+        .status,
+        422
+    );
+
+    // Pending content is NOT published on /fs/ or /changes.
+    assert_eq!(
+        t.api("GET", "/fs/preferences/coffee.md", &[], "")
+            .await
+            .status,
+        404
+    );
+    let ch = t.api("GET", &format!("/changes?since={c0}"), &[], "").await;
+    assert!(!ch.body.contains("preferences/coffee.md"), "{}", ch.body);
+
+    // Originating agent can check status; other agent gets 404; agents get 403 on owner review UI.
+    let st_resp = t.api("GET", &status_url, &[], "").await;
+    assert_eq!(st_resp.status, 200);
+    assert_eq!(st_resp.json()["status"], "pending");
+    assert!(!st_resp.body.contains("Oat cortado"));
+    assert_eq!(
+        t.req("GET", &status_url, &[("authorization", &muse_auth)], "")
+            .await
+            .status,
+        404
+    );
+    assert_eq!(t.api("GET", "/reviews", &[], "").await.status, 403);
+    assert_eq!(
+        t.api("POST", &format!("/reviews/{rev_pref}/approve"), &[], "")
+            .await
+            .status,
+        403
+    );
+
+    // Owner detail page shows diff + CSRF; missing CSRF is refused; approving lands on main.
+    let detail = t
+        .req(
+            "GET",
+            &format!("/reviews/{rev_pref}"),
+            &[("cookie", &admin)],
+            "",
+        )
+        .await;
+    assert_eq!(detail.status, 200);
+    assert!(detail.body.contains("Oat cortado"), "{}", detail.body);
+    let csrf = csrf_from(&detail.body);
+    assert_eq!(
+        t.req(
+            "POST",
+            &format!("/reviews/{rev_pref}/approve"),
+            &[("cookie", &admin)],
+            "",
+        )
+        .await
+        .status,
+        403
+    );
+    let approved = t
+        .req(
+            "POST",
+            &format!("/reviews/{rev_pref}/approve"),
+            &[
+                ("cookie", &admin),
+                ("accept", "application/json"),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!("csrf={csrf}"),
+        )
+        .await;
+    assert_eq!(approved.status, 200, "{}", approved.body);
+    let commit_sha = approved.json()["cursor"].as_str().unwrap().to_owned();
+    // Second approve fails with 409.
+    assert_eq!(
+        t.req(
+            "POST",
+            &format!("/reviews/{rev_pref}/approve"),
+            &[
+                ("cookie", &admin),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!("csrf={csrf}"),
+        )
+        .await
+        .status,
+        409
+    );
+    // File is now live on main and visible in /changes and /reviews/{id}/status.
+    assert_eq!(
+        t.api("GET", "/fs/preferences/coffee.md", &[], "")
+            .await
+            .body,
+        "Oat cortado\n"
+    );
+    let st_after = t.api("GET", &status_url, &[], "").await;
+    assert_eq!(st_after.json()["status"], "approved");
+    assert_eq!(st_after.json()["cursor"], commit_sha);
+
+    // 2. profile.md write with a provider key masks the key BEFORE staging, and browser form gets 202.
+    let stripe = "sk_live_4eC39HqLyjWDarjtT1zdp7dc";
+    let r = t
+        .api("PUT", "/fs/profile.md", &[], format!("Bio\nkey {stripe}\n"))
+        .await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    assert_eq!(
+        r.json()["masked"],
+        serde_json::json!([{ "kind": "stripe-access-token", "line": 2 }])
+    );
+    let rev_prof = r.json()["review_id"].as_str().unwrap().to_owned();
+    let prof_detail = t
+        .req(
+            "GET",
+            &format!("/reviews/{rev_prof}"),
+            &[("cookie", &admin)],
+            "",
+        )
+        .await;
+    assert!(prof_detail.body.contains("sk_live_***"));
+    assert!(!prof_detail.body.contains(stripe));
+
+    // Reject with note: main stays untouched and agent sees rejected + note.
+    let rej = t
+        .req(
+            "POST",
+            &format!("/reviews/{rev_prof}/reject"),
+            &[
+                ("cookie", &admin),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!("csrf={csrf}&note=keep+original+bio"),
+        )
+        .await;
+    assert_eq!(rej.status, 303);
+    let st_rej = t
+        .api("GET", &format!("/reviews/{rev_prof}/status"), &[], "")
+        .await;
+    assert_eq!(st_rej.json()["status"], "rejected");
+    assert_eq!(st_rej.json()["note"], "keep original bio");
+
+    // Browser form editing profile.md gets 202 "Waiting for owner review", NOT a redirect to /fs/profile.md.
+    let login = t
+        .req(
+            "POST",
+            "/login",
+            &[("content-type", "application/x-www-form-urlencoded")],
+            "username=grok%40dev&password=correct+horse+battery+staple",
+        )
+        .await;
+    let agent_cookie = login.cookie();
+    let edit_prof = t
+        .req("GET", "/edit/profile.md", &[("cookie", &agent_cookie)], "")
+        .await;
+    let agent_csrf = csrf_from(&edit_prof.body);
+    let form_save = t
+        .req(
+            "POST",
+            "/fs/profile.md",
+            &[
+                ("cookie", &agent_cookie),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!("_method=PUT&content=Updated+profile%0A&if_match=&csrf={agent_csrf}"),
+        )
+        .await;
+    assert_eq!(form_save.status, 202, "{}", form_save.body);
+    assert!(
+        form_save.body.contains("Waiting for owner review") && form_save.body.contains("/status"),
+        "{}",
+        form_save.body
+    );
+
+    // 3. Batch threshold: 25 brand-new files land directly; 20 existing edits land directly;
+    //    20 existing edits + 5 no-ops land directly; 21 existing edits wait for review.
+    let new_25: Vec<_> = (0..25)
+        .map(|i| serde_json::json!({ "path": format!("sources/import/f{i:02}.md"), "content": format!("v1 {i}\n") }))
+        .collect();
+    assert_eq!(
+        t.api(
+            "POST",
+            "/batch",
+            &[],
+            serde_json::json!({ "writes": new_25 }).to_string()
+        )
+        .await
+        .status,
+        200
+    );
+    let edit_20: Vec<_> = (0..20)
+        .map(|i| serde_json::json!({ "path": format!("sources/import/f{i:02}.md"), "content": format!("v2 {i}\n") }))
+        .collect();
+    assert_eq!(
+        t.api(
+            "POST",
+            "/batch",
+            &[],
+            serde_json::json!({ "writes": edit_20 }).to_string()
+        )
+        .await
+        .status,
+        200
+    );
+    // 20 actual edits + 5 unchanged no-ops → still only 20 effective changes → lands directly.
+    let mut edit_20_plus_noops: Vec<_> = (0..20)
+        .map(|i| serde_json::json!({ "path": format!("sources/import/f{i:02}.md"), "content": format!("v3 {i}\n") }))
+        .collect();
+    for i in 20..25 {
+        edit_20_plus_noops.push(
+            serde_json::json!({ "path": format!("sources/import/f{i:02}.md"), "content": format!("v1 {i}\n") }),
+        );
+    }
+    assert_eq!(
+        t.api(
+            "POST",
+            "/batch",
+            &[],
+            serde_json::json!({ "writes": edit_20_plus_noops }).to_string()
+        )
+        .await
+        .status,
+        200
+    );
+    // 21 actual existing edits → held for review!
+    let edit_21: Vec<_> = (0..21)
+        .map(|i| serde_json::json!({ "path": format!("sources/import/f{i:02}.md"), "content": format!("v4 {i}\n") }))
+        .collect();
+    let r21 = t
+        .api(
+            "POST",
+            "/batch",
+            &[],
+            serde_json::json!({ "writes": edit_21 }).to_string(),
+        )
+        .await;
+    assert_eq!(r21.status, 202, "{}", r21.body);
+    assert!(r21.body.contains("over 20"), "{}", r21.body);
+
+    // 4. Stale base_sha conflict on approval, expired blob (410), and revoked agent (409).
+    let r_stale = t
+        .api("PUT", "/fs/preferences/coffee.md", &[], "Cold brew\n")
+        .await;
+    assert_eq!(r_stale.status, 202);
+    let rev_stale = r_stale.json()["review_id"].as_str().unwrap().to_owned();
+    // Owner edits preferences/coffee.md directly while review is pending.
+    let owner_edit = t
+        .req(
+            "POST",
+            "/fs/preferences/coffee.md",
+            &[
+                ("cookie", &admin),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!("_method=PUT&content=Matcha%0A&if_match=&csrf={csrf}"),
+        )
+        .await;
+    assert_eq!(owner_edit.status, 303);
+    assert_eq!(
+        t.req(
+            "POST",
+            &format!("/reviews/{rev_stale}/approve"),
+            &[
+                ("cookie", &admin),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!("csrf={csrf}"),
+        )
+        .await
+        .status,
+        409
+    );
+    assert_eq!(
+        t.api("GET", "/fs/preferences/coffee.md", &[], "")
+            .await
+            .body,
+        "Matcha\n"
+    );
+
+    // Expired staged blob → 410 Gone.
+    let r_exp = t
+        .api("PUT", "/fs/preferences/tea.md", &[], "Sencha\n")
+        .await;
+    assert_eq!(r_exp.status, 202);
+    let rev_exp = r_exp.json()["review_id"].as_str().unwrap().to_owned();
+    let exp_sha = r_exp.json()["sha"].as_str().unwrap().to_owned();
+    t.mem.drop_staged_blob(1, &exp_sha);
+    assert_eq!(
+        t.req(
+            "POST",
+            &format!("/reviews/{rev_exp}/approve"),
+            &[
+                ("cookie", &admin),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!("csrf={csrf}"),
+        )
+        .await
+        .status,
+        410
+    );
+
+    // Revoked agent → 409 Conflict on approve.
+    let r_rev = t
+        .api("PUT", "/fs/preferences/music.md", &[], "Jazz\n")
+        .await;
+    assert_eq!(r_rev.status, 202);
+    let rev_revoked = r_rev.json()["review_id"].as_str().unwrap().to_owned();
+    let grok =
+        t.st.store
+            .agent_by_name(&t.org_id, "grok")
+            .await
+            .unwrap()
+            .unwrap();
+    t.st.store.revoke_agent(&grok.id).await.unwrap();
+    assert_eq!(
+        t.req(
+            "POST",
+            &format!("/reviews/{rev_revoked}/approve"),
+            &[
+                ("cookie", &admin),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!("csrf={csrf}"),
+        )
+        .await
+        .status,
+        409
+    );
+}
+
+#[tokio::test]
+async fn selective_owner_undo_preserves_other_work() {
+    use pas::repo::{Author, Change, RepoBackend};
+
+    let t = setup(1000).await;
+    let admin = t.admin_cookie().await;
+    let grok =
+        t.st.store
+            .agent_by_name(&t.org_id, "grok")
+            .await
+            .unwrap()
+            .unwrap();
+    let muse =
+        t.st.store
+            .create_agent(&t.org_id, "muse", "muse", None, None)
+            .await
+            .unwrap();
+    let muse_key = t.st.store.create_api_key(&muse.id, 86400).await.unwrap();
+    let muse_auth = format!("Bearer {muse_key}");
+
+    // Seed baseline files written by muse before the cutoff.
+    for (p, body) in [
+        ("/fs/notes/shared.md", "original shared\n"),
+        ("/fs/notes/to-restore.md", "keep me\n"),
+        ("/fs/notes/before-grok.md", "v0\n"),
+    ] {
+        assert_eq!(
+            t.req("PUT", p, &[("authorization", &muse_auth)], body)
+                .await
+                .status,
+            201
+        );
+    }
+
+    // Also add an older commit by grok BEFORE the cutoff time to prove `since` excludes it.
+    let old_r = t
+        .api("PUT", "/fs/notes/old-grok.md", &[], "from last month\n")
+        .await;
+    assert_eq!(old_r.status, 201);
+    let old_sha = old_r.json()["cursor"].as_str().unwrap().to_owned();
+    let old_ts = pas::now() - 10 * 86400;
+    t.st.store
+        .set_commit_log_time(&t.org_id, &old_sha, old_ts)
+        .await
+        .unwrap();
+    t.mem.set_commit_timestamp(1, &old_sha, old_ts);
+
+    let cutoff = pas::now() - 60;
+
+    // 1. grok creates g1.md, edits shared.md, creates conflict.md.
+    assert_eq!(
+        t.api("PUT", "/fs/notes/g1.md", &[], "grok new\n")
+            .await
+            .status,
+        201
+    );
+    assert_eq!(
+        t.api("PUT", "/fs/notes/shared.md", &[], "grok edit\n")
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        t.api("PUT", "/fs/notes/conflict.md", &[], "grok v1\n")
+            .await
+            .status,
+        201
+    );
+
+    // 2. muse creates unrelated m1.md, edits conflict.md AFTER grok, and edits before-grok.md BEFORE grok.
+    assert_eq!(
+        t.req(
+            "PUT",
+            "/fs/notes/m1.md",
+            &[("authorization", &muse_auth)],
+            "muse unrelated\n"
+        )
+        .await
+        .status,
+        201
+    );
+    assert_eq!(
+        t.req(
+            "PUT",
+            "/fs/notes/conflict.md",
+            &[("authorization", &muse_auth)],
+            "grok v1\nmuse v2\n"
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        t.req(
+            "PUT",
+            "/fs/notes/before-grok.md",
+            &[("authorization", &muse_auth)],
+            "v1 by muse\n"
+        )
+        .await
+        .status,
+        200
+    );
+
+    // 3. grok edits before-grok.md AFTER muse, and deletes to-restore.md (approved by owner).
+    assert_eq!(
+        t.api("PUT", "/fs/notes/before-grok.md", &[], "v2 by grok\n")
+            .await
+            .status,
+        200
+    );
+    let del_r = t.api("DELETE", "/fs/notes/to-restore.md", &[], "").await;
+    assert_eq!(del_r.status, 202);
+    let del_rev = del_r.json()["review_id"].as_str().unwrap().to_owned();
+    let csrf = csrf_from(
+        &t.req(
+            "GET",
+            &format!("/reviews/{del_rev}"),
+            &[("cookie", &admin)],
+            "",
+        )
+        .await
+        .body,
+    );
+    assert_eq!(
+        t.req(
+            "POST",
+            &format!("/reviews/{del_rev}/approve"),
+            &[
+                ("cookie", &admin),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!("csrf={csrf}"),
+        )
+        .await
+        .status,
+        303
+    );
+
+    // 4. Spoofed external commit directly in the git repo with git author "grok" (NOT in SQLite!).
+    let repo_ref =
+        t.st.store
+            .org(&t.org_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .repo()
+            .unwrap();
+    let h_before_spoof = t.mem.head(&repo_ref, true).await.unwrap();
+    t.mem
+        .commit(
+            &repo_ref,
+            &h_before_spoof,
+            &[Change {
+                path: "notes/spoofed.md".into(),
+                content: Some(b"external commit\n".to_vec()),
+            }],
+            &Author {
+                name: "grok".into(),
+                email: "grok@spoof.example".into(),
+            },
+            "spoofed commit",
+        )
+        .await
+        .unwrap();
+
+    // Non-owner agent cannot access /undo.
+    assert_eq!(t.api("GET", "/undo", &[], "").await.status, 403);
+
+    // Revoke grok first — owner must still be able to undo a revoked agent's writes!
+    t.st.store.revoke_agent(&grok.id).await.unwrap();
+
+    // Preview undo as owner.
+    let preview = t
+        .req(
+            "GET",
+            &format!("/undo?agent={}&since={cutoff}&format=json", grok.id),
+            &[("cookie", &admin)],
+            "",
+        )
+        .await;
+    assert_eq!(preview.status, 200, "{}", preview.body);
+    let pj = preview.json();
+    assert_eq!(pj["truncated"], false);
+    let expected_head = pj["head"].as_str().unwrap().to_owned();
+    let action_map: std::collections::HashMap<String, String> = pj["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            (
+                a["path"].as_str().unwrap().to_owned(),
+                a["kind"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        action_map.get("notes/g1.md").map(String::as_str),
+        Some("delete")
+    );
+    assert_eq!(
+        action_map.get("notes/shared.md").map(String::as_str),
+        Some("restore")
+    );
+    assert_eq!(
+        action_map.get("notes/to-restore.md").map(String::as_str),
+        Some("recreate")
+    );
+    assert_eq!(
+        action_map.get("notes/before-grok.md").map(String::as_str),
+        Some("restore")
+    );
+    assert!(!action_map.contains_key("notes/conflict.md"));
+    assert!(!action_map.contains_key("notes/m1.md"));
+    assert!(!action_map.contains_key("notes/spoofed.md"));
+    assert!(!action_map.contains_key("notes/old-grok.md"));
+
+    let conflicts: Vec<&str> = pj["conflicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(conflicts, vec!["notes/conflict.md"]);
+
+    // Stale expected_head fails with 409 and changes nothing.
+    let stale_apply = t
+        .req(
+            "POST",
+            "/undo",
+            &[
+                ("cookie", &admin),
+                ("accept", "application/json"),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!(
+                "csrf={csrf}&agent={}&since={cutoff}&expected_head=deadbeef",
+                grok.id
+            ),
+        )
+        .await;
+    assert_eq!(stale_apply.status, 409, "{}", stale_apply.body);
+
+    // Apply with exact expected_head succeeds as a forward commit!
+    let commits_before = t.mem.commit_count(1);
+    let applied = t
+        .req(
+            "POST",
+            "/undo",
+            &[
+                ("cookie", &admin),
+                ("accept", "application/json"),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!(
+                "csrf={csrf}&agent={}&since={cutoff}&expected_head={expected_head}",
+                grok.id
+            ),
+        )
+        .await;
+    assert_eq!(applied.status, 200, "{}", applied.body);
+    assert_eq!(
+        t.mem.commit_count(1),
+        commits_before + 1,
+        "undo is a new forward commit, preserving history"
+    );
+
+    // Verify exact repo state after selective undo!
+    assert_eq!(
+        t.req(
+            "GET",
+            "/fs/notes/g1.md",
+            &[("authorization", &muse_auth)],
+            ""
+        )
+        .await
+        .status,
+        404
+    );
+    assert_eq!(
+        t.req(
+            "GET",
+            "/fs/notes/shared.md",
+            &[("authorization", &muse_auth)],
+            ""
+        )
+        .await
+        .body,
+        "original shared\n"
+    );
+    assert_eq!(
+        t.req(
+            "GET",
+            "/fs/notes/to-restore.md",
+            &[("authorization", &muse_auth)],
+            ""
+        )
+        .await
+        .body,
+        "keep me\n"
+    );
+    assert_eq!(
+        t.req(
+            "GET",
+            "/fs/notes/before-grok.md",
+            &[("authorization", &muse_auth)],
+            ""
+        )
+        .await
+        .body,
+        "v1 by muse\n",
+        "muse's earlier edit preserved"
+    );
+    assert_eq!(
+        t.req(
+            "GET",
+            "/fs/notes/conflict.md",
+            &[("authorization", &muse_auth)],
+            ""
+        )
+        .await
+        .body,
+        "grok v1\nmuse v2\n",
+        "later edit by muse not overwritten"
+    );
+    assert_eq!(
+        t.req(
+            "GET",
+            "/fs/notes/m1.md",
+            &[("authorization", &muse_auth)],
+            ""
+        )
+        .await
+        .body,
+        "muse unrelated\n"
+    );
+    assert_eq!(
+        t.req(
+            "GET",
+            "/fs/notes/spoofed.md",
+            &[("authorization", &muse_auth)],
+            ""
+        )
+        .await
+        .body,
+        "external commit\n",
+        "spoofed git author not undone"
+    );
+    assert_eq!(
+        t.req(
+            "GET",
+            "/fs/notes/old-grok.md",
+            &[("authorization", &muse_auth)],
+            ""
+        )
+        .await
+        .body,
+        "from last month\n",
+        "commit older than cutoff not undone"
+    );
+}
+
+#[tokio::test]
+async fn selective_undo_refuses_truncated_history() {
+    use pas::repo::{Author, Change, RepoBackend};
+
+    let t = setup(1000).await;
+    let admin = t.admin_cookie().await;
+    let grok =
+        t.st.store
+            .agent_by_name(&t.org_id, "grok")
+            .await
+            .unwrap()
+            .unwrap();
+
+    // One commit by grok, followed by 205 other commits so grok's commit falls past MAX_HISTORY (200).
+    let r = t.api("PUT", "/fs/notes/deep.md", &[], "early\n").await;
+    assert_eq!(r.status, 201);
+    let repo_ref =
+        t.st.store
+            .org(&t.org_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .repo()
+            .unwrap();
+    let mut h = t.mem.head(&repo_ref, true).await.unwrap();
+    let author = Author {
+        name: "owner".into(),
+        email: "owner@agents.localhost".into(),
+    };
+    for i in 0..205 {
+        match t
+            .mem
+            .commit(
+                &repo_ref,
+                &h,
+                &[Change {
+                    path: "notes/counter.md".into(),
+                    content: Some(format!("{i}\n").into_bytes()),
+                }],
+                &author,
+                &format!("step {i}"),
+            )
+            .await
+            .unwrap()
+        {
+            pas::repo::CommitOutcome::Committed(s) => h = s,
+            _ => panic!("expected commit"),
+        }
+    }
+
+    let preview = t
+        .req(
+            "GET",
+            &format!("/undo?agent={}&since=0&format=json", grok.id),
+            &[("cookie", &admin)],
+            "",
+        )
+        .await;
+    assert_eq!(preview.status, 200, "{}", preview.body);
+    assert_eq!(preview.json()["truncated"], true);
+
+    let csrf = csrf_from(
+        &t.req("GET", "/agents", &[("cookie", &admin)], "")
+            .await
+            .body,
+    );
+    let apply = t
+        .req(
+            "POST",
+            "/undo",
+            &[
+                ("cookie", &admin),
+                ("accept", "application/json"),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!("csrf={csrf}&agent={}&since=0&expected_head={h}", grok.id),
+        )
+        .await;
+    assert_eq!(apply.status, 422, "{}", apply.body);
 }

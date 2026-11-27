@@ -11,13 +11,16 @@ pub mod crypto;
 pub mod error;
 pub mod fs;
 pub mod login;
+pub mod policy;
 pub mod prompts;
 pub mod repo;
+pub mod review;
 pub mod secrets;
 pub mod state;
 pub mod store;
 pub mod template;
 pub mod types;
+pub mod undo;
 pub mod views;
 pub mod web;
 pub mod webhooks;
@@ -71,6 +74,7 @@ pub fn router(st: Shared) -> Router {
             )),
         )
         .route("/changes", get(changes::changes))
+        .route("/reviews/{id}/status", get(review::status))
         .route("/whoami", get(login::whoami))
         .route("/prompts/onboard", get(prompts::onboard_route))
         .route("/prompts/import", get(prompts::import_route))
@@ -96,6 +100,11 @@ pub fn router(st: Shared) -> Router {
         .route("/agents/{id}/key", post(admin::new_key))
         .route("/agents/{id}/reset", post(admin::reset_agent))
         .route("/agents/{id}/revoke", post(admin::revoke_agent))
+        .route("/reviews", get(review::list))
+        .route("/reviews/{id}", get(review::detail))
+        .route("/reviews/{id}/approve", post(review::approve))
+        .route("/reviews/{id}/reject", post(review::reject))
+        .route("/undo", get(undo::page).post(undo::apply))
         .route("/bundle", get(admin::bundle_page).post(admin::bundle))
         .route("/paste", get(admin::paste_page).post(admin::paste))
         .route("/audit", get(admin::audit))

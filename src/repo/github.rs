@@ -232,6 +232,26 @@ impl GitHub {
             .map_err(other)
     }
 
+    async fn create_blob(&self, r: &RepoRef, bytes: &[u8]) -> RepoResult<String> {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        match self
+            .call(
+                r,
+                Method::POST,
+                &format!("/repos/{}/git/blobs", r.full_name),
+                Some(json!({ "content": b64, "encoding": "base64" })),
+            )
+            .await?
+        {
+            Some((s, v)) if s.is_success() => v["sha"]
+                .as_str()
+                .ok_or_else(|| other("blob without sha"))
+                .map(str::to_owned),
+            Some((s, v)) => Err(other(format!("create blob: HTTP {s}: {}", v["message"]))),
+            None => Err(RepoError::NoAccess),
+        }
+    }
+
     fn tree_entries(v: &Value) -> Vec<Entry> {
         v["tree"]
             .as_array()
@@ -592,6 +612,69 @@ impl RepoBackend for GitHub {
         Ok(Compare::Ahead { files, commits })
     }
 
+    async fn history(
+        &self,
+        r: &RepoRef,
+        head: &str,
+        limit: usize,
+    ) -> RepoResult<(Vec<CommitDetail>, bool)> {
+        if limit == 0 {
+            return Ok((Vec::new(), true));
+        }
+        let mut out = Vec::new();
+        let mut page = 1usize;
+        let per_page = limit.min(100);
+        while out.len() < limit {
+            let path = format!(
+                "/repos/{}/commits?sha={head}&per_page={per_page}&page={page}",
+                r.full_name
+            );
+            let Some(v) = self.get_ok(r, &path).await? else {
+                return Err(RepoError::NoAccess);
+            };
+            let items = v
+                .as_array()
+                .ok_or_else(|| other("commits response was not an array"))?;
+            if items.is_empty() {
+                break;
+            }
+            for c in items {
+                if out.len() >= limit {
+                    break;
+                }
+                let parents = c["parents"]
+                    .as_array()
+                    .map(|a| a.as_slice())
+                    .unwrap_or_default();
+                let parent = parents
+                    .first()
+                    .and_then(|p| p["sha"].as_str())
+                    .map(str::to_owned);
+                let date_str = c["commit"]["author"]["date"]
+                    .as_str()
+                    .or_else(|| c["commit"]["committer"]["date"].as_str())
+                    .unwrap_or("");
+                out.push(CommitDetail {
+                    sha: c["sha"].as_str().unwrap_or("").to_owned(),
+                    parent,
+                    is_merge: parents.len() > 1,
+                    author: c["commit"]["author"]["name"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned(),
+                    message: c["commit"]["message"].as_str().unwrap_or("").to_owned(),
+                    timestamp: parse_iso8601_unix(date_str).unwrap_or(0),
+                });
+            }
+            if items.len() < per_page {
+                return Ok((out, false));
+            }
+            page += 1;
+        }
+        let truncated = out.last().and_then(|c| c.parent.as_ref()).is_some();
+        Ok((out, truncated))
+    }
+
     async fn commit(
         &self,
         r: &RepoRef,
@@ -622,28 +705,7 @@ impl RepoBackend for GitHub {
                         json!({ "path": c.path, "mode": "100644", "type": "blob", "content": text })
                     }
                     None => {
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                        let sha = match self
-                            .call(
-                                r,
-                                Method::POST,
-                                &format!("/repos/{repo}/git/blobs"),
-                                Some(json!({ "content": b64, "encoding": "base64" })),
-                            )
-                            .await?
-                        {
-                            Some((s, v)) if s.is_success() => v["sha"]
-                                .as_str()
-                                .ok_or_else(|| other("blob without sha"))?
-                                .to_owned(),
-                            Some((s, v)) => {
-                                return Err(other(format!(
-                                    "create blob: HTTP {s}: {}",
-                                    v["message"]
-                                )));
-                            }
-                            None => return Err(RepoError::NoAccess),
-                        };
+                        let sha = self.create_blob(r, bytes).await?;
                         json!({ "path": c.path, "mode": "100644", "type": "blob", "sha": sha })
                     }
                 },
@@ -719,6 +781,20 @@ impl RepoBackend for GitHub {
         }
     }
 
+    async fn stage_blob(&self, r: &RepoRef, bytes: &[u8]) -> RepoResult<String> {
+        self.create_blob(r, bytes).await
+    }
+
+    async fn read_blob(&self, r: &RepoRef, blob_sha: &str) -> RepoResult<Option<Vec<u8>>> {
+        let Some(v) = self
+            .get_ok(r, &format!("/repos/{}/git/blobs/{blob_sha}", r.full_name))
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self::decode_content(&v)?))
+    }
+
     fn invalidate(&self, repo_id: i64) {
         self.heads.lock().unwrap().remove(&repo_id);
     }
@@ -726,4 +802,41 @@ impl RepoBackend for GitHub {
     fn last_ok(&self) -> i64 {
         self.last_ok.load(Ordering::Relaxed)
     }
+}
+
+/// Parse an ISO-8601 / RFC 3339 timestamp (as returned by GitHub commits) into unix seconds.
+pub fn parse_iso8601_unix(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (date_part, rest) = s.split_once(['T', 't', ' '])?;
+    let mut d = date_part.split('-');
+    let year: i32 = d.next()?.parse().ok()?;
+    let month: u8 = d.next()?.parse().ok()?;
+    let day: u8 = d.next()?.parse().ok()?;
+    let date =
+        time::Date::from_calendar_date(year, time::Month::try_from(month).ok()?, day).ok()?;
+
+    let (time_part, offset_secs) = if let Some(t) = rest.strip_suffix(['Z', 'z']) {
+        (t, 0i64)
+    } else if let Some((t, off)) = rest.rsplit_once('+') {
+        (t, parse_offset(off)?)
+    } else if let Some((t, off)) = rest.rsplit_once('-') {
+        (t, -parse_offset(off)?)
+    } else {
+        (rest, 0i64)
+    };
+    let time_part = time_part.split('.').next()?;
+    let mut t = time_part.split(':');
+    let hour: u8 = t.next()?.parse().ok()?;
+    let min: u8 = t.next()?.parse().ok()?;
+    let sec: u8 = t.next().unwrap_or("0").parse().ok()?;
+    let tm = time::Time::from_hms(hour, min, sec).ok()?;
+    let dt = time::PrimitiveDateTime::new(date, tm).assume_utc();
+    Some(dt.unix_timestamp() - offset_secs)
+}
+
+fn parse_offset(off: &str) -> Option<i64> {
+    let (h, m) = off.split_once(':')?;
+    let hh: i64 = h.parse().ok()?;
+    let mm: i64 = m.parse().ok()?;
+    Some(hh * 3600 + mm * 60)
 }
