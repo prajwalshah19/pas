@@ -102,6 +102,16 @@ pub struct CommitInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct CommitDetail {
+    pub sha: String,
+    pub parent: Option<String>,
+    pub is_merge: bool,
+    pub author: String,
+    pub message: String,
+    pub timestamp: i64,
+}
+
+#[derive(Debug, Clone)]
 pub enum Compare {
     /// `base` is an ancestor of `head` (or equal to it).
     Ahead {
@@ -168,6 +178,14 @@ pub trait RepoBackend: Send + Sync {
     /// Every file in the tree at `sha`.
     async fn list_all(&self, r: &RepoRef, sha: &str) -> RepoResult<Vec<Entry>>;
     async fn compare(&self, r: &RepoRef, base: &str, head: &str) -> RepoResult<Compare>;
+    /// Walk backwards from `head` along first-parent history, returning at most `limit` commits
+    /// (newest first) and whether earlier history was truncated.
+    async fn history(
+        &self,
+        r: &RepoRef,
+        head: &str,
+        limit: usize,
+    ) -> RepoResult<(Vec<CommitDetail>, bool)>;
     async fn commit(
         &self,
         r: &RepoRef,
@@ -176,6 +194,10 @@ pub trait RepoBackend: Send + Sync {
         author: &Author,
         message: &str,
     ) -> RepoResult<CommitOutcome>;
+    /// Stage bytes as a git blob in the repo without touching `main`. Returns the blob SHA.
+    async fn stage_blob(&self, r: &RepoRef, bytes: &[u8]) -> RepoResult<String>;
+    /// Read a previously staged blob by its git blob SHA.
+    async fn read_blob(&self, r: &RepoRef, blob_sha: &str) -> RepoResult<Option<Vec<u8>>>;
     /// Forget cached state for a repo (on a `push` webhook).
     fn invalidate(&self, _repo_id: i64) {}
     /// Unix time of the last successful backend call, for `/healthz`.

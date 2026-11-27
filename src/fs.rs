@@ -275,6 +275,23 @@ pub async fn write(
     idem_key: Option<String>,
 ) -> ApiResult<(StatusCode, Value)> {
     let repo = p.repo()?;
+    let check_paths: Vec<&str> = match &op {
+        WriteOp::Move(to) => vec![path.as_str(), to.as_str()],
+        _ => vec![path.as_str()],
+    };
+    if let Err(e) = crate::policy::check_agent_paths(&p.who, &check_paths) {
+        st.store
+            .audit(
+                &p.org.id,
+                &p.actor(),
+                op.verb(),
+                Some(path.as_str()),
+                403,
+                None,
+            )
+            .await;
+        return Err(e);
+    }
     if p.scope == Scope::Device && !matches!(op, WriteOp::Put(_)) {
         return Err(ApiError::Forbidden(
             "device tokens can only read and create files".into(),
@@ -309,8 +326,9 @@ pub async fn write(
     }
 
     let request_sig = match &op {
+        WriteOp::Put(content) => format!("put {path} {}", git_blob_sha(content)),
         WriteOp::Move(to) => format!("mv {path} {to}"),
-        other => format!("{} {path}", other.verb()),
+        WriteOp::Delete => format!("delete {path}"),
     };
     if let Some(key) = &idem_key {
         if key.len() > 100 {
@@ -439,12 +457,146 @@ pub async fn write(
         };
 
         let message = format!("{}: {summary}\n\n{agent_trailer}", p.display_name());
+        let proposed: Vec<crate::policy::ProposedChange<'_>> = match &op {
+            WriteOp::Put(_) => vec![crate::policy::ProposedChange {
+                path: path.as_str(),
+                is_delete: false,
+                is_move: false,
+                existed_before: current.is_some(),
+            }],
+            WriteOp::Delete => vec![crate::policy::ProposedChange {
+                path: path.as_str(),
+                is_delete: true,
+                is_move: false,
+                existed_before: true,
+            }],
+            WriteOp::Move(to) => vec![
+                crate::policy::ProposedChange {
+                    path: to.as_str(),
+                    is_delete: false,
+                    is_move: true,
+                    existed_before: false,
+                },
+                crate::policy::ProposedChange {
+                    path: path.as_str(),
+                    is_delete: true,
+                    is_move: true,
+                    existed_before: true,
+                },
+            ],
+        };
+        let reasons = crate::policy::review_reasons(&p.who, &proposed);
+        if !reasons.is_empty() {
+            let (stage_items, extra) = match &op {
+                WriteOp::Put(content) => {
+                    let mut m = serde_json::Map::new();
+                    m.insert("path".into(), json!(path.as_str()));
+                    m.insert("sha".into(), json!(git_blob_sha(content)));
+                    m.insert("binary".into(), json!(as_text(content).is_none()));
+                    m.insert("masked".into(), json!(masked));
+                    (
+                        vec![crate::review::StageItem {
+                            path: path.to_string(),
+                            from_path: None,
+                            op: if created { "create" } else { "modify" },
+                            base_sha: current.as_ref().map(|c| c.sha.clone()),
+                            content: Some(content.clone()),
+                            masked: masked.clone(),
+                        }],
+                        m,
+                    )
+                }
+                WriteOp::Delete => {
+                    let mut m = serde_json::Map::new();
+                    m.insert("path".into(), json!(path.as_str()));
+                    (
+                        vec![crate::review::StageItem {
+                            path: path.to_string(),
+                            from_path: None,
+                            op: "delete",
+                            base_sha: current.as_ref().map(|c| c.sha.clone()),
+                            content: None,
+                            masked: Vec::new(),
+                        }],
+                        m,
+                    )
+                }
+                WriteOp::Move(to) => {
+                    let cur = current.as_ref().expect("checked above");
+                    let mut m = serde_json::Map::new();
+                    m.insert("path".into(), json!(to.as_str()));
+                    m.insert("from".into(), json!(path.as_str()));
+                    (
+                        vec![
+                            crate::review::StageItem {
+                                path: to.to_string(),
+                                from_path: Some(path.to_string()),
+                                op: "move_to",
+                                base_sha: None,
+                                content: Some(cur.bytes.clone()),
+                                masked: Vec::new(),
+                            },
+                            crate::review::StageItem {
+                                path: path.to_string(),
+                                from_path: None,
+                                op: "move_from",
+                                base_sha: Some(cur.sha.clone()),
+                                content: None,
+                                masked: Vec::new(),
+                            },
+                        ],
+                        m,
+                    )
+                }
+            };
+            let (status, body) = crate::review::enqueue(
+                st,
+                p,
+                &repo,
+                &head,
+                op.verb(),
+                &summary,
+                &reasons,
+                &message,
+                &stage_items,
+                extra,
+            )
+            .await?;
+            if let Some(key) = &idem_key {
+                st.store
+                    .save_idempotent(
+                        p.subject_id(),
+                        key,
+                        &request_sig,
+                        status.as_u16() as i64,
+                        &body.to_string(),
+                    )
+                    .await?;
+            }
+            return Ok((status, body));
+        }
+
         match st
             .backend
             .commit(&repo, &head, &changes, &author, &message)
             .await?
         {
             CommitOutcome::Committed(sha) => {
+                let (agent_id, source) = match &p.who {
+                    Who::Owner => (None, "owner"),
+                    Who::Agent { id, .. } => (Some(id.as_str()), "direct"),
+                };
+                st.store
+                    .record_commit(
+                        &p.org.id,
+                        repo.repo_id,
+                        &sha,
+                        agent_id,
+                        &p.actor(),
+                        source,
+                        None,
+                    )
+                    .await;
                 st.store.count_write(p.subject_id()).await?;
                 let (status, body) = match &op {
                     WriteOp::Put(content) => (
@@ -606,6 +758,35 @@ pub async fn post(
     };
     let is_put = matches!(op, WriteOp::Put(_));
     match write(&st, &p, &path, op, expected, form.idempotency_key).await {
+        Ok((StatusCode::ACCEPTED, body)) => {
+            let review_id = body["review_id"].as_str().unwrap_or("");
+            let status_url = body["status_url"].as_str().unwrap_or("/reviews");
+            let reasons: Vec<String> = body["reasons"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let masked: Vec<String> = body["masked"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| {
+                            Some(format!(
+                                "masked {} on line {}",
+                                v["kind"].as_str()?,
+                                v["line"].as_u64()?
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let page =
+                views::review_queued(path.as_str(), review_id, status_url, &reasons, &masked);
+            Ok((StatusCode::ACCEPTED, Html(page.into_string())).into_response())
+        }
         Ok((status, body)) if body["masked"].as_array().is_some_and(|v| !v.is_empty()) => {
             Ok(json_response(status, body))
         }
@@ -643,6 +824,7 @@ pub async fn edit(State(st): State<Shared>, p: Principal, uri: Uri) -> ApiResult
     }
     let repo = p.repo()?;
     let path = file_path(&uri, "/edit/")?;
+    crate::policy::check_agent_paths(&p.who, &[path.as_str()])?;
     let head = st.backend.head(&repo, false).await?;
     let current = st.backend.read_file(&repo, &head, path.as_str()).await?;
     if current.as_ref().is_some_and(|c| c.text().is_none()) {
@@ -787,13 +969,31 @@ pub async fn batch(
             )));
         }
     }
+    let all_paths: Vec<&str> = seen.iter().copied().collect();
+    if let Err(e) = crate::policy::check_agent_paths(&p.who, &all_paths) {
+        st.store
+            .audit(
+                &p.org.id,
+                &p.actor(),
+                "batch",
+                Some("root instruction file"),
+                403,
+                None,
+            )
+            .await;
+        return Err(e);
+    }
 
     let idem_key = header_str(&headers, "idempotency-key");
-    let mut sorted: Vec<&str> = seen.iter().copied().collect();
-    sorted.sort_unstable();
+    let mut sig_parts: Vec<String> = writes
+        .iter()
+        .map(|(path, bytes, _, _)| format!("W:{path}:{}", git_blob_sha(bytes)))
+        .chain(deletes.iter().map(|(path, _)| format!("D:{path}")))
+        .collect();
+    sig_parts.sort_unstable();
     let request_sig = format!(
         "batch {n} {}",
-        crate::crypto::sha256(sorted.join("\n").as_bytes())
+        crate::crypto::sha256(sig_parts.join("\n").as_bytes())
             .iter()
             .take(8)
             .map(|b| format!("{b:02x}"))
@@ -911,11 +1111,14 @@ pub async fn batch(
             )));
         }
 
-        let mut changes: Vec<Change> = writes
+        let eff_writes: Vec<_> = writes
             .iter()
             .filter(|(path, bytes, _, _)| {
                 tree.get(path.as_str()).map(|(s, _)| s) != Some(&git_blob_sha(bytes))
             })
+            .collect();
+        let mut changes: Vec<Change> = eff_writes
+            .iter()
             .map(|(path, bytes, _, _)| Change {
                 path: path.to_string(),
                 content: Some(bytes.clone()),
@@ -932,12 +1135,117 @@ pub async fn batch(
             ));
         }
 
+        let mut proposed: Vec<crate::policy::ProposedChange<'_>> = eff_writes
+            .iter()
+            .map(|(path, _, _, _)| crate::policy::ProposedChange {
+                path: path.as_str(),
+                is_delete: false,
+                is_move: false,
+                existed_before: tree.contains_key(path.as_str()),
+            })
+            .collect();
+        proposed.extend(
+            deletes
+                .iter()
+                .map(|(path, _)| crate::policy::ProposedChange {
+                    path: path.as_str(),
+                    is_delete: true,
+                    is_move: false,
+                    existed_before: true,
+                }),
+        );
+        let reasons = crate::policy::review_reasons(&p.who, &proposed);
+        if !reasons.is_empty() {
+            let mut stage_items: Vec<crate::review::StageItem> = eff_writes
+                .iter()
+                .map(|(path, bytes, _, masked)| {
+                    let base_sha = tree.get(path.as_str()).map(|(s, _)| s.clone());
+                    crate::review::StageItem {
+                        path: path.to_string(),
+                        from_path: None,
+                        op: if base_sha.is_some() {
+                            "modify"
+                        } else {
+                            "create"
+                        },
+                        base_sha,
+                        content: Some(bytes.clone()),
+                        masked: masked.clone(),
+                    }
+                })
+                .collect();
+            stage_items.extend(deletes.iter().map(|(path, _)| crate::review::StageItem {
+                path: path.to_string(),
+                from_path: None,
+                op: "delete",
+                base_sha: tree.get(path.as_str()).map(|(s, _)| s.clone()),
+                content: None,
+                masked: Vec::new(),
+            }));
+            let mut extra = serde_json::Map::new();
+            extra.insert("written".into(), json!(written));
+            extra.insert(
+                "deleted".into(),
+                json!(
+                    deletes
+                        .iter()
+                        .map(|(path, _)| path.as_str())
+                        .collect::<Vec<_>>()
+                ),
+            );
+            let summary = format!(
+                "batch of {} write(s), {} delete(s)",
+                eff_writes.len(),
+                deletes.len()
+            );
+            let (status, body) = crate::review::enqueue(
+                &st,
+                &p,
+                &repo,
+                &head,
+                "batch",
+                &summary,
+                &reasons,
+                &message,
+                &stage_items,
+                extra,
+            )
+            .await?;
+            if let Some(key) = &idem_key {
+                st.store
+                    .save_idempotent(
+                        p.subject_id(),
+                        key,
+                        &request_sig,
+                        status.as_u16() as i64,
+                        &body.to_string(),
+                    )
+                    .await?;
+            }
+            return Ok(json_response(status, body));
+        }
+
         match st
             .backend
             .commit(&repo, &head, &changes, &author, &message)
             .await?
         {
             CommitOutcome::Committed(sha) => {
+                let (agent_id, source) = match &p.who {
+                    Who::Owner => (None, "owner"),
+                    Who::Agent { id, .. } => (Some(id.as_str()), "direct"),
+                };
+                st.store
+                    .record_commit(
+                        &p.org.id,
+                        repo.repo_id,
+                        &sha,
+                        agent_id,
+                        &p.actor(),
+                        source,
+                        None,
+                    )
+                    .await;
                 st.store.count_write(p.subject_id()).await?;
                 let body = json!({
                     "cursor": sha,

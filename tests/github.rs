@@ -278,3 +278,71 @@ async fn binary_files_are_uploaded_as_base64_blobs() {
         other => panic!("{other:?}"),
     }
 }
+
+#[tokio::test]
+async fn stage_read_blob_and_history_work_against_github_api() {
+    use base64::Engine;
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    mock_token(&server, 1).await;
+
+    let bytes = b"staged content\n";
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Mock::given(method("POST"))
+        .and(path("/repos/o/memory/git/blobs"))
+        .and(body_partial_json(
+            json!({ "content": b64, "encoding": "base64" }),
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "sha": "blobsha1" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/memory/git/blobs/blobsha1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({ "sha": "blobsha1", "encoding": "base64", "content": format!("{b64}\n") }),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/memory/git/blobs/missing"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/o/memory/commits"))
+        .and(query_param("sha", "c2"))
+        .and(query_param("per_page", "2"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "sha": "c2",
+                "parents": [{ "sha": "c1" }],
+                "commit": { "author": { "name": "instinct", "date": "2026-11-26T12:00:00Z" }, "message": "second" }
+            },
+            {
+                "sha": "c1",
+                "parents": [{ "sha": "c0" }],
+                "commit": { "author": { "name": "owner", "date": "2026-11-25T12:00:00Z" }, "message": "first" }
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    let g = gh(&server);
+    assert_eq!(g.stage_blob(&repo(), bytes).await.unwrap(), "blobsha1");
+    assert_eq!(
+        g.read_blob(&repo(), "blobsha1").await.unwrap().as_deref(),
+        Some(bytes.as_slice())
+    );
+    assert_eq!(g.read_blob(&repo(), "missing").await.unwrap(), None);
+
+    let (commits, truncated) = g.history(&repo(), "c2", 2).await.unwrap();
+    assert_eq!(commits.len(), 2);
+    assert_eq!(commits[0].sha, "c2");
+    assert_eq!(commits[0].parent.as_deref(), Some("c1"));
+    assert!(!commits[0].is_merge);
+    assert!(commits[0].timestamp > commits[1].timestamp);
+    assert!(truncated, "c1 still has parent c0 beyond limit=2");
+}

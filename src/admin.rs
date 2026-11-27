@@ -30,6 +30,7 @@ pub async fn home(State(st): State<Shared>, jar: CookieJar) -> ApiResult<Respons
     {
         let agents = st.store.agents(&org.id).await?;
         let recent = st.store.audit_rows(&org.id, None, None, 20).await?;
+        let pending_reviews = st.store.pending_review_count(&org.id).await.unwrap_or(0);
         let head = match org.repo() {
             Some(r) => st.backend.head(&r, false).await.ok(),
             None => None,
@@ -39,6 +40,7 @@ pub async fn home(State(st): State<Shared>, jar: CookieJar) -> ApiResult<Respons
             agents: &agents,
             recent: &recent,
             head: head.as_deref(),
+            pending_reviews,
         });
         return Ok(Html(page.into_string()).into_response());
     }
@@ -271,6 +273,9 @@ pub async fn upgrade_readme(
             .commit(&r, &head, &changes, &author, &msg)
             .await?
         {
+            st.store
+                .record_commit(&p.org.id, r.repo_id, &sha, None, "owner", "owner", None)
+                .await;
             st.store
                 .audit(
                     &p.org.id,
@@ -820,6 +825,11 @@ pub async fn paste(
         }
         match crate::fs::prepare_content(content.into_bytes()) {
             Ok((bytes, masked)) => {
+                if crate::policy::is_owner_only(path.as_str()) {
+                    notices.push(format!(
+                        "{path}: root instruction file — committing this updates the rules agents follow"
+                    ));
+                }
                 notices.extend(
                     masked
                         .iter()
@@ -889,6 +899,17 @@ pub async fn paste(
             .commit(&repo, &head, &changes, &author, &message)
             .await?
         {
+            st.store
+                .record_commit(
+                    &p.org.id,
+                    repo.repo_id,
+                    &sha,
+                    Some(&agent.id),
+                    "owner",
+                    "paste",
+                    None,
+                )
+                .await;
             st.store
                 .audit(
                     &p.org.id,

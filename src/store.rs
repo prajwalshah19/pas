@@ -96,6 +96,68 @@ pub struct AuditRow {
     pub at: i64,
 }
 
+#[derive(Debug, Clone, FromRow)]
+pub struct Review {
+    pub id: String,
+    pub org_id: String,
+    pub repo_id: i64,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub action: String,
+    pub summary: String,
+    pub reasons: String,
+    pub commit_message: String,
+    pub base_head: String,
+    pub status: String,
+    pub created_at: i64,
+    pub decided_at: Option<i64>,
+    pub commit_sha: Option<String>,
+    pub decision_note: Option<String>,
+}
+
+impl Review {
+    pub fn reason_list(&self) -> Vec<String> {
+        serde_json::from_str(&self.reasons).unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ReviewItem {
+    pub id: i64,
+    pub review_id: String,
+    pub path: String,
+    pub from_path: Option<String>,
+    pub op: String,
+    pub base_sha: Option<String>,
+    pub staged_sha: Option<String>,
+    pub size: i64,
+    pub binary: i64,
+    pub masked_json: String,
+}
+
+pub struct NewReview<'a> {
+    pub org_id: &'a str,
+    pub repo_id: i64,
+    pub agent_id: &'a str,
+    pub agent_name: &'a str,
+    pub action: &'a str,
+    pub summary: &'a str,
+    pub reasons: &'a [String],
+    pub commit_message: &'a str,
+    pub base_head: &'a str,
+}
+
+pub struct NewReviewItem {
+    pub path: String,
+    pub from_path: Option<String>,
+    pub op: String,
+    pub base_sha: Option<String>,
+    pub staged_sha: Option<String>,
+    pub size: i64,
+    pub binary: bool,
+    pub masked_json: String,
+}
+
 pub struct NewSession {
     /// The value to hand out (cookie or bearer token). Only its hash is stored.
     pub token: String,
@@ -723,5 +785,234 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    // ---- reviews ----
+
+    pub async fn create_review(
+        &self,
+        r: NewReview<'_>,
+        items: &[NewReviewItem],
+    ) -> sqlx::Result<Review> {
+        let id = new_id("rev");
+        let t = now();
+        let reasons_json = serde_json::to_string(r.reasons).unwrap_or_else(|_| "[]".into());
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "insert into reviews (id, org_id, repo_id, agent_id, agent_name, action, summary, reasons, commit_message, base_head, status, created_at) \
+             values (?,?,?,?,?,?,?,?,?,?,'pending',?)",
+        )
+        .bind(&id)
+        .bind(r.org_id)
+        .bind(r.repo_id)
+        .bind(r.agent_id)
+        .bind(r.agent_name)
+        .bind(r.action)
+        .bind(r.summary)
+        .bind(&reasons_json)
+        .bind(r.commit_message)
+        .bind(r.base_head)
+        .bind(t)
+        .execute(&mut *tx)
+        .await?;
+
+        for item in items {
+            sqlx::query(
+                "insert into review_items (review_id, path, from_path, op, base_sha, staged_sha, size, binary, masked_json) \
+                 values (?,?,?,?,?,?,?,?,?)",
+            )
+            .bind(&id)
+            .bind(&item.path)
+            .bind(&item.from_path)
+            .bind(&item.op)
+            .bind(&item.base_sha)
+            .bind(&item.staged_sha)
+            .bind(item.size)
+            .bind(item.binary as i64)
+            .bind(&item.masked_json)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(self.review(&id).await?.expect("just inserted"))
+    }
+
+    pub async fn review(&self, id: &str) -> sqlx::Result<Option<Review>> {
+        sqlx::query_as("select * from reviews where id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    pub async fn review_items(&self, review_id: &str) -> sqlx::Result<Vec<ReviewItem>> {
+        sqlx::query_as("select * from review_items where review_id = ? order by id")
+            .bind(review_id)
+            .fetch_all(&self.pool)
+            .await
+    }
+
+    pub async fn reviews(&self, org_id: &str, limit: i64) -> sqlx::Result<Vec<Review>> {
+        sqlx::query_as(
+            "select * from reviews where org_id = ? \
+             order by case when status = 'pending' then 0 else 1 end, created_at desc limit ?",
+        )
+        .bind(org_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    pub async fn pending_review_count(&self, org_id: &str) -> sqlx::Result<i64> {
+        let row: (i64,) =
+            sqlx::query_as("select count(*) from reviews where org_id = ? and status = 'pending'")
+                .bind(org_id)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(row.0)
+    }
+
+    /// Atomically claim a pending review for commit (`pending` -> `committing`).
+    /// Returns false if another request already claimed, approved, or rejected it.
+    pub async fn claim_review_for_commit(&self, id: &str, org_id: &str) -> sqlx::Result<bool> {
+        let r = sqlx::query(
+            "update reviews set status = 'committing' where id = ? and org_id = ? and status = 'pending'",
+        )
+        .bind(id)
+        .bind(org_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    /// Restore a claimed review back to `pending` when commit failed before landing.
+    pub async fn release_review_claim(&self, id: &str, org_id: &str) -> sqlx::Result<()> {
+        sqlx::query(
+            "update reviews set status = 'pending' where id = ? and org_id = ? and status = 'committing'",
+        )
+        .bind(id)
+        .bind(org_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn finish_review_approved(
+        &self,
+        id: &str,
+        org_id: &str,
+        commit_sha: &str,
+    ) -> sqlx::Result<bool> {
+        let r = sqlx::query(
+            "update reviews set status = 'approved', decided_at = ?, commit_sha = ? \
+             where id = ? and org_id = ? and status = 'committing'",
+        )
+        .bind(now())
+        .bind(commit_sha)
+        .bind(id)
+        .bind(org_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    pub async fn reject_review(
+        &self,
+        id: &str,
+        org_id: &str,
+        note: Option<&str>,
+    ) -> sqlx::Result<bool> {
+        let r = sqlx::query(
+            "update reviews set status = 'rejected', decided_at = ?, decision_note = ? \
+             where id = ? and org_id = ? and status = 'pending'",
+        )
+        .bind(now())
+        .bind(note)
+        .bind(id)
+        .bind(org_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    // ---- commit attribution ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_commit(
+        &self,
+        org_id: &str,
+        repo_id: i64,
+        sha: &str,
+        agent_id: Option<&str>,
+        actor: &str,
+        source: &str,
+        review_id: Option<&str>,
+    ) {
+        let r = sqlx::query(
+            "insert or ignore into commit_log (org_id, repo_id, sha, agent_id, actor, source, review_id, at) \
+             values (?,?,?,?,?,?,?,?)",
+        )
+        .bind(org_id)
+        .bind(repo_id)
+        .bind(sha)
+        .bind(agent_id)
+        .bind(actor)
+        .bind(source)
+        .bind(review_id)
+        .bind(now())
+        .execute(&self.pool)
+        .await;
+        if let Err(e) = r {
+            tracing::error!(error = %e, "commit_log write failed");
+        }
+    }
+
+    /// Test helper: adjust a commit_log row's timestamp.
+    pub async fn set_commit_log_time(&self, org_id: &str, sha: &str, at: i64) -> sqlx::Result<()> {
+        sqlx::query("update commit_log set at = ? where org_id = ? and sha = ?")
+            .bind(at)
+            .bind(org_id)
+            .bind(sha)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Authenticated commit SHAs for `agent_id` (with fallback to pre-migration `audit` rows
+    /// for `agent:<agent_name>`) at or after `since`. Never matches owner commits or unauthenticated
+    /// commits pushed directly to GitHub.
+    pub async fn agent_commit_shas_since(
+        &self,
+        org_id: &str,
+        repo_id: i64,
+        agent_id: &str,
+        agent_name: &str,
+        since: i64,
+    ) -> sqlx::Result<std::collections::HashSet<String>> {
+        let mut shas: Vec<(String,)> = sqlx::query_as(
+            "select sha from commit_log where org_id = ? and repo_id = ? and agent_id = ? and at >= ?",
+        )
+        .bind(org_id)
+        .bind(repo_id)
+        .bind(agent_id)
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let actor = format!("agent:{agent_name}");
+        let legacy: Vec<(String,)> = sqlx::query_as(
+            "select cursor from audit \
+             where org_id = ? and actor = ? and action in ('put', 'delete', 'mv', 'batch') \
+               and status in (200, 201) and cursor is not null and at >= ? \
+               and cursor not in (select sha from commit_log where org_id = ? and repo_id = ?)",
+        )
+        .bind(org_id)
+        .bind(&actor)
+        .bind(since)
+        .bind(org_id)
+        .bind(repo_id)
+        .fetch_all(&self.pool)
+        .await?;
+        shas.extend(legacy);
+        Ok(shas.into_iter().map(|(s,)| s).collect())
     }
 }

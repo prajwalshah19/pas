@@ -2,7 +2,9 @@
 //! and submit every page.
 
 use crate::repo::{Entry, EntryKind};
-use crate::store::{Agent, AuditRow, DeviceCode, Org};
+use crate::review::ReviewItemPreview;
+use crate::store::{Agent, AuditRow, DeviceCode, Org, Review};
+use crate::undo::UndoPlan;
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 
 const STYLE: &str = ":root{--bg:#fcfbfa;--fg:#3d2b27;--muted:#8a7c78;--line:#e4dedb;--soft:#f4f1ef}*{box-sizing:border-box}html{background:var(--bg);-webkit-text-size-adjust:100%}body{font-family:ui-sans-serif,system-ui,-apple-system,\"Segoe UI\",sans-serif;color:var(--fg);background:var(--bg);max-width:52rem;margin:3rem auto;padding:0 1.25rem;line-height:1.55;font-size:16px;-webkit-font-smoothing:antialiased}h1,h2,h3{font-weight:600;letter-spacing:-.01em;line-height:1.25}h1{font-size:1.6rem;margin:0 0 1.25rem}h2{font-size:1.2rem;margin:2.5rem 0 .75rem}a,a:visited{color:var(--fg);text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:3px}a:hover{text-decoration-color:var(--fg)}hr{border:0;border-top:1px dotted var(--line);margin:1.5rem 0}nav{color:var(--muted);font-size:.95rem}nav button{font-size:.85rem;padding:.15rem .7rem;border-radius:8px}pre{white-space:pre-wrap;background:var(--soft);padding:1rem 1.25rem;border-radius:12px;font-size:.9rem;line-height:1.7}code,pre,textarea{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}code{background:var(--soft);padding:.1rem .35rem;border-radius:6px;font-size:.9em}pre code{background:none;padding:0}table{border-collapse:collapse;width:100%}td,th{padding:.6rem .75rem .6rem 0;border-bottom:1px dotted var(--line);text-align:left;vertical-align:top}th{font-weight:500;color:var(--muted);font-size:.9rem}button,input[type=submit]{font:inherit;font-weight:500;color:var(--fg);background:#fff;border:1px solid var(--line);border-radius:10px;padding:.4rem 1rem;cursor:pointer}button:hover,input[type=submit]:hover{border-color:var(--muted)}button:disabled{opacity:.45;cursor:default}input:not([type=submit]):not([type=checkbox]):not([type=radio]),select,textarea{font:inherit;color:var(--fg);background:#fff;border:1px solid var(--line);border-radius:10px;padding:.45rem .7rem;max-width:100%}textarea{width:100%;font-size:.9rem}input:focus,select:focus,textarea:focus,button:focus-visible{outline:2px solid var(--line);outline-offset:1px;border-color:var(--muted)}label{color:var(--fg)}a[data-copy]{display:inline-block;font-weight:500;text-decoration:none;color:var(--fg);background:#fff;border:1px solid var(--line);border-radius:10px;padding:.4rem 1rem}a[data-copy]:hover{border-color:var(--muted)}details summary{cursor:pointer;color:var(--muted);font-size:.95rem}details[open] summary{margin-bottom:.4rem}details form{display:inline-block;margin:0 .35rem .35rem 0}details button{font-size:.85rem;padding:.2rem .7rem;border-radius:8px}#copy-status:empty{display:none}#copy-status{color:var(--muted);font-size:.9rem}@media(max-width:640px){body{margin:1.25rem auto;font-size:15px}h1{font-size:1.35rem}nav{display:flex;align-items:center;gap:.35rem;white-space:nowrap;overflow-x:auto;scrollbar-width:none;margin:0 -1.25rem;padding:.25rem 1.25rem;-webkit-mask-image:linear-gradient(90deg,#000 85%,transparent)}nav::-webkit-scrollbar{display:none}nav form{flex:none}hr{margin:.75rem 0 1.25rem}pre{padding:.85rem 1rem;font-size:.82rem}table{display:block;overflow-x:auto}td,th{padding:.5rem .6rem .5rem 0;font-size:.9rem}input:not([type=submit]):not([type=checkbox]):not([type=radio]),select{width:100%}}details{margin:1.25rem 0}nav[aria-label=Breadcrumb]{margin-bottom:1.25rem}nav [aria-current]{color:var(--fg)}form[action$=\"/key\"],form[action$=\"/reset\"],form[action$=\"/revoke\"]{display:inline-block;margin:0 .5rem .5rem 0}[data-copy]{position:relative;padding-left:2.2rem!important}[data-copy]::before,[data-copy]::after{content:\"\";position:absolute;width:.6rem;height:.6rem;border:1.5px solid currentColor;border-radius:3px;top:50%;left:.85rem}[data-copy]::before{margin-top:-.45rem}[data-copy]::after{margin:-.25rem 0 0 .22rem;background:#fff}[data-copied]::before{display:none}[data-copied]::after{width:.35rem;height:.65rem;margin:-.42rem 0 0 .2rem;border-width:0 2px 2px 0;border-radius:0;transform:rotate(45deg);background:none}#copy-status:not([data-kind=error]){position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}.note,.ok{padding:.85rem 1.1rem;border-radius:12px;border:1px solid var(--line)}.note{background:#fbf6ec}.ok{background:#f1f6ef}";
@@ -28,7 +30,7 @@ fn page(title: &str, back: Option<&str>, nav: Option<Markup>, body: Markup) -> M
 
 fn admin_nav() -> Markup {
     html! {
-        nav { a href="/" { "Home" } " · " a href="/agents" { "Agents" } " · " a href="/device/approve" { "Device codes" } " · "
+        nav { a href="/" { "Home" } " · " a href="/agents" { "Agents" } " · " a href="/reviews" { "Reviews" } " · " a href="/undo" { "Undo" } " · " a href="/device/approve" { "Device codes" } " · "
               a href="/import" { "Import context" } " · " a href="/bundle" { "Copy for an agent" } " · " a href="/paste" { "Paste updates" } " · " a href="/audit" { "Audit" } " · "
               a href="/fs/" { "Files" } " · "
               form method="post" action="/logout" style="display:inline" { button { "Sign out" } } }
@@ -214,6 +216,7 @@ pub struct Dashboard<'a> {
     pub agents: &'a [Agent],
     pub recent: &'a [AuditRow],
     pub head: Option<&'a str>,
+    pub pending_reviews: i64,
 }
 
 pub fn dashboard(d: Dashboard) -> Markup {
@@ -227,6 +230,9 @@ pub fn dashboard(d: Dashboard) -> Markup {
             @match &d.org.repo_full_name {
                 Some(repo) => p class="ok" { "Repo: " code { (repo) } @if let Some(h) = d.head { " · head " code { (short(h)) } } }
                 None => p class="note" { "Memory isn't connected to a repo yet. " a href="/setup" { "Finish setup" } "." }
+            }
+            @if d.pending_reviews > 0 {
+                p class="note" { (d.pending_reviews) " agent write(s) waiting for review. " a href="/reviews" { "Review now" } "." }
             }
             h2 { "Agents" }
             @if d.agents.is_empty() { p { "None yet. " a href="/agents" { "Add one" } "." } }
@@ -523,6 +529,7 @@ pub fn manage_agent(agent: &Agent, csrf: &str, line: &str, prompt: &str) -> Mark
                                     form method="post" action={ "/agents/" (agent.id) "/key" } { input type="hidden" name="csrf" value=(csrf); button { "New API key" } }
                                     form method="post" action={ "/agents/" (agent.id) "/reset" } { input type="hidden" name="csrf" value=(csrf); input type="hidden" name="totp" value=(if agent.totp_secret.is_some() { "on" } else { "" }); button { "New password" } }
                                     form method="post" action={ "/agents/" (agent.id) "/revoke" } { input type="hidden" name="csrf" value=(csrf); button { "Revoke" } }
+                                    p { a href={ "/undo?agent=" (agent.id) } { "Undo writes from " (agent.name) } }
         },
     )
 }
@@ -651,6 +658,249 @@ pub fn error_page(status: u16, code: &str, message: &str, back: &str) -> Markup 
             p.note { (message) }
             p { small { "HTTP " (status) " · " code { (code) } } }
             p { a href="/" { "Home" } }
+        },
+    )
+}
+
+pub fn review_queued(
+    path: &str,
+    review_id: &str,
+    status_url: &str,
+    reasons: &[String],
+    masked: &[String],
+) -> Markup {
+    page(
+        "Waiting for review",
+        Some(&format!("/fs/{}", parent_dir(path))),
+        Some(crumbs(path)),
+        html! {
+            h1 { "Waiting for owner review" }
+            p.note { "Nothing changed yet. This write to " code { (path) } " requires owner approval before landing in memory." }
+            @if !reasons.is_empty() {
+                p { "Why: " (reasons.join(", ")) "." }
+            }
+            @for m in masked { p { (m) } }
+            p { "Review: " code { (review_id) } " · " a href=(status_url) { "Check status" } }
+        },
+    )
+}
+
+pub fn reviews_list(reviews: &[Review]) -> Markup {
+    page(
+        "Reviews",
+        Some("/"),
+        Some(admin_nav()),
+        html! {
+            h1 { "Reviews" }
+            p { "High-impact agent writes wait here until you approve or reject them. Nothing changes on main until approved." }
+            @if reviews.is_empty() {
+                p { "No reviews yet." }
+            } @else {
+                table {
+                    tr { th { "When (UTC)" } th { "Agent" } th { "Change" } th { "Why" } th { "Status" } th {} }
+                    @for r in reviews {
+                        tr {
+                            td { (fmt_time(r.created_at)) }
+                            td { (r.agent_name) }
+                            td { (r.summary) }
+                            td { (r.reason_list().join(", ")) }
+                            td { (if r.status == "committing" { "pending" } else { r.status.as_str() }) }
+                            td { a href={ "/reviews/" (r.id) } title="Inspect review" { "↗" } }
+                        }
+                    }
+                }
+            }
+        },
+    )
+}
+
+pub fn review_detail(
+    rev: &Review,
+    items: &[ReviewItemPreview],
+    warnings: &[String],
+    can_approve: bool,
+    csrf: &str,
+) -> Markup {
+    let status = if rev.status == "committing" {
+        "pending"
+    } else {
+        rev.status.as_str()
+    };
+    page(
+        &format!("Review {}", rev.id),
+        Some("/reviews"),
+        Some(admin_nav()),
+        html! {
+            h1 { "Review: " (rev.summary) }
+            p {
+                "Agent: " strong { (rev.agent_name) }
+                " · queued " (fmt_time(rev.created_at)) " UTC"
+                " · status: " strong { (status) }
+                @if let Some(sha) = &rev.commit_sha { " · commit " code { (short(sha)) } }
+            }
+            p { "Why: " (rev.reason_list().join(", ")) "." }
+            @if let Some(note) = &rev.decision_note {
+                p.note { "Note: " (note) }
+            }
+            @for w in warnings {
+                p.note { (w) }
+            }
+            @for item in items {
+                h3 {
+                    (item.op) " " code { (item.path) }
+                    @if let Some(from) = &item.from_path { " (from " code { (from) } ")" }
+                }
+                @if let Some(c) = &item.conflict {
+                    p.note { "Conflict: " (c) }
+                }
+                @for m in &item.masked {
+                    p { "Masked " (m.kind) " on line " (m.line) "." }
+                }
+                @if item.missing_blob {
+                    p.note { "Staged content expired in the repository." }
+                } @else if item.binary {
+                    p { "Binary file, " (item.size) " bytes (not shown inline)." }
+                } @else if let Some(diff) = &item.diff {
+                    pre { (diff) }
+                }
+            }
+            @if status == "pending" {
+                hr;
+                form method="post" action={ "/reviews/" (rev.id) "/approve" } style="display:inline-block;margin-right:.5rem" {
+                    input type="hidden" name="csrf" value=(csrf);
+                    button disabled[!can_approve] { "Approve and commit" }
+                }
+                form method="post" action={ "/reviews/" (rev.id) "/reject" } style="display:inline-block" {
+                    input type="hidden" name="csrf" value=(csrf);
+                    input name="note" placeholder="Optional reason";
+                    " "
+                    button { "Reject" }
+                }
+            }
+        },
+    )
+}
+
+pub fn review_status(rev: &Review, status: &str, paths: &[&str]) -> Markup {
+    page(
+        &format!("Review {}", rev.id),
+        Some("/fs/"),
+        None,
+        html! {
+            h1 { "Review " code { (rev.id) } }
+            p { "Status: " strong { (status) } }
+            p { "Change: " (rev.summary) }
+            p { "Why: " (rev.reason_list().join(", ")) "." }
+            @if !paths.is_empty() {
+                p { "Paths: " code { (paths.join(", ")) } }
+            }
+            @if let Some(sha) = &rev.commit_sha {
+                p.ok { "Approved and committed at cursor " code { (sha) } "." }
+            }
+            @if let Some(note) = &rev.decision_note {
+                p.note { "Owner note: " (note) }
+            }
+        },
+    )
+}
+
+pub struct UndoView<'a> {
+    pub agents: &'a [Agent],
+    pub selected_agent: Option<&'a str>,
+    pub since_input: &'a str,
+    pub preset: &'a str,
+    pub csrf: &'a str,
+    pub error: Option<&'a str>,
+    pub notice: Option<&'a str>,
+    pub plan: Option<(&'a Agent, &'a str, &'a UndoPlan)>,
+}
+
+pub fn undo_page(v: UndoView) -> Markup {
+    page(
+        "Undo agent writes",
+        Some("/"),
+        Some(admin_nav()),
+        html! {
+            h1 { "Undo agent writes" }
+            p { "Revert one agent's changes since a point in time as a new forward commit. Files later edited by another author are skipped and listed as conflicts." }
+            @if let Some(e) = v.error { p.note { (e) } }
+            @if let Some(n) = v.notice { p.note { (n) } }
+            form method="get" action="/undo" {
+                p {
+                    label {
+                        "Agent "
+                        select name="agent" required {
+                            @for a in v.agents {
+                                option value=(a.id) selected[v.selected_agent == Some(a.id.as_str()) || v.selected_agent == Some(a.name.as_str())] {
+                                    (a.name) @if a.revoked_at.is_some() { " (revoked)" }
+                                }
+                            }
+                        }
+                    }
+                }
+                p {
+                    label {
+                        "Window "
+                        select name="preset" {
+                            option value="1h" selected[v.preset == "1h"] { "Last 1 hour" }
+                            option value="24h" selected[v.preset == "24h"] { "Last 24 hours" }
+                            option value="7d" selected[v.preset == "7d"] { "Last 7 days" }
+                            option value="30d" selected[v.preset == "30d"] { "Last 30 days" }
+                            option value="all" selected[v.preset == "all"] { "All recent history" }
+                        }
+                    }
+                    " "
+                    label {
+                        "or exact UTC time "
+                        input name="since" value=(v.since_input) placeholder="YYYY-MM-DD or YYYY-MM-DD HH:MM";
+                    }
+                }
+                p { button { "Preview undo" } }
+            }
+            @if let Some((agent, since_label, plan)) = v.plan {
+                hr;
+                h2 { "Preview: undo " (agent.name) " since " (since_label) " UTC" }
+                p { "Current head: " code { (short(&plan.head)) } }
+                @if let Some(w) = &plan.warning {
+                    p.note { (w) }
+                } @else if plan.target_commits.is_empty() {
+                    p { "No commits by " (agent.name) " since " (since_label) " UTC." }
+                } @else {
+                    p { (plan.target_commits.len()) " commit(s) by " (agent.name) " in this window." }
+                    @if !plan.conflicts.is_empty() {
+                        h3 { "Skipped conflicts (" (plan.conflicts.len()) ")" }
+                        p.note { "These files were changed later by another author and will not be overwritten:" }
+                        ul {
+                            @for c in &plan.conflicts {
+                                li {
+                                    code { (c.path) } " — changed later by " strong { (c.later_author) }
+                                    " (" code { (short(&c.later_sha)) } "): " (c.later_message)
+                                }
+                            }
+                        }
+                    }
+                    @if plan.actions.is_empty() {
+                        p { "No files can be cleanly reverted." }
+                    } @else {
+                        h3 { "Files to revert (" (plan.actions.len()) ")" }
+                        @for a in &plan.actions {
+                            h3 { (a.kind.label()) " " code { (a.path) } }
+                            @if a.binary {
+                                p { "Binary file (diff not shown inline)." }
+                            } @else if let Some(diff) = &a.diff {
+                                pre { (diff) }
+                            }
+                        }
+                        form method="post" action="/undo" {
+                            input type="hidden" name="csrf" value=(v.csrf);
+                            input type="hidden" name="agent" value=(agent.id);
+                            input type="hidden" name="since" value=(plan.since);
+                            input type="hidden" name="expected_head" value=(plan.head);
+                            button { "Undo these changes" }
+                        }
+                    }
+                }
+            }
         },
     )
 }

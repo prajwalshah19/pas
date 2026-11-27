@@ -11,11 +11,18 @@ struct Commit {
     tree: BTreeMap<String, Vec<u8>>,
     author: String,
     message: String,
+    timestamp: i64,
+}
+
+#[derive(Default)]
+struct MemRepo {
+    commits: Vec<Commit>,
+    blobs: HashMap<String, Vec<u8>>,
 }
 
 #[derive(Default)]
 pub struct MemoryBackend {
-    repos: Mutex<HashMap<i64, Vec<Commit>>>,
+    repos: Mutex<HashMap<i64, MemRepo>>,
 }
 
 fn commit_sha(parent: &str, tree: &BTreeMap<String, Vec<u8>>, message: &str) -> String {
@@ -44,12 +51,16 @@ impl MemoryBackend {
         let sha = commit_sha("", &tree, "initial");
         self.repos.lock().unwrap().insert(
             repo_id,
-            vec![Commit {
-                sha,
-                tree,
-                author: "pas".into(),
-                message: "initial".into(),
-            }],
+            MemRepo {
+                commits: vec![Commit {
+                    sha,
+                    tree,
+                    author: "pas".into(),
+                    message: "initial".into(),
+                    timestamp: crate::now(),
+                }],
+                blobs: HashMap::new(),
+            },
         );
     }
 
@@ -58,8 +69,34 @@ impl MemoryBackend {
             .lock()
             .unwrap()
             .get(&repo_id)
-            .map(|v| v.len())
+            .map(|r| r.commits.len())
             .unwrap_or(0)
+    }
+
+    /// Test helper: remove a staged blob to simulate GC / expiration.
+    pub fn drop_staged_blob(&self, repo_id: i64, blob_sha: &str) {
+        if let Some(r) = self.repos.lock().unwrap().get_mut(&repo_id) {
+            r.blobs.remove(blob_sha);
+        }
+    }
+
+    /// Test helper: adjust a commit's recorded timestamp.
+    pub fn set_commit_timestamp(&self, repo_id: i64, sha: &str, ts: i64) {
+        if let Some(r) = self.repos.lock().unwrap().get_mut(&repo_id)
+            && let Some(c) = r.commits.iter_mut().find(|c| c.sha == sha)
+        {
+            c.timestamp = ts;
+        }
+    }
+
+    fn with_mem<T>(
+        &self,
+        r: &RepoRef,
+        f: impl FnOnce(&mut MemRepo) -> RepoResult<T>,
+    ) -> RepoResult<T> {
+        let mut repos = self.repos.lock().unwrap();
+        let repo = repos.get_mut(&r.repo_id).ok_or(RepoError::NoAccess)?;
+        f(repo)
     }
 
     fn with_repo<T>(
@@ -67,9 +104,7 @@ impl MemoryBackend {
         r: &RepoRef,
         f: impl FnOnce(&mut Vec<Commit>) -> RepoResult<T>,
     ) -> RepoResult<T> {
-        let mut repos = self.repos.lock().unwrap();
-        let commits = repos.get_mut(&r.repo_id).ok_or(RepoError::NoAccess)?;
-        f(commits)
+        self.with_mem(r, |m| f(&mut m.commits))
     }
 }
 
@@ -212,6 +247,46 @@ impl RepoBackend for MemoryBackend {
         })
     }
 
+    async fn history(
+        &self,
+        r: &RepoRef,
+        head: &str,
+        limit: usize,
+    ) -> RepoResult<(Vec<CommitDetail>, bool)> {
+        self.with_repo(r, |c| {
+            let hi = c
+                .iter()
+                .position(|x| x.sha == head)
+                .ok_or_else(|| RepoError::Other(format!("unknown head {head}")))?;
+            let mut out = Vec::new();
+            let mut idx = hi;
+            loop {
+                if out.len() >= limit {
+                    return Ok((out, true));
+                }
+                let x = &c[idx];
+                let parent = if idx > 0 {
+                    Some(c[idx - 1].sha.clone())
+                } else {
+                    None
+                };
+                out.push(CommitDetail {
+                    sha: x.sha.clone(),
+                    parent,
+                    is_merge: false,
+                    author: x.author.clone(),
+                    message: x.message.clone(),
+                    timestamp: x.timestamp,
+                });
+                if idx == 0 {
+                    break;
+                }
+                idx -= 1;
+            }
+            Ok((out, false))
+        })
+    }
+
     async fn commit(
         &self,
         r: &RepoRef,
@@ -242,9 +317,22 @@ impl RepoBackend for MemoryBackend {
                 tree,
                 author: author.name.clone(),
                 message: message.to_owned(),
+                timestamp: crate::now(),
             });
             Ok(CommitOutcome::Committed(sha))
         })
+    }
+
+    async fn stage_blob(&self, r: &RepoRef, bytes: &[u8]) -> RepoResult<String> {
+        let sha = git_blob_sha(bytes);
+        self.with_mem(r, |m| {
+            m.blobs.insert(sha.clone(), bytes.to_vec());
+            Ok(sha)
+        })
+    }
+
+    async fn read_blob(&self, r: &RepoRef, blob_sha: &str) -> RepoResult<Option<Vec<u8>>> {
+        self.with_mem(r, |m| Ok(m.blobs.get(blob_sha).cloned()))
     }
 
     fn last_ok(&self) -> i64 {
