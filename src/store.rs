@@ -91,14 +91,20 @@ pub struct Review {
     pub repo_id: i64,
     pub agent_id: String,
     pub agent_name: String,
+    pub author_provider: String,
     pub action: String,
     pub summary: String,
     pub reasons: String,
     pub commit_message: String,
     pub base_head: String,
     pub status: String,
+    pub required_approvals: i64,
+    pub require_cross_provider: i64,
+    pub bulk_destructive: i64,
+    pub proposer_reason: Option<String>,
     pub created_at: i64,
     pub decided_at: Option<i64>,
+    pub decided_by: Option<String>,
     pub commit_sha: Option<String>,
     pub decision_note: Option<String>,
 }
@@ -107,6 +113,36 @@ impl Review {
     pub fn reason_list(&self) -> Vec<String> {
         serde_json::from_str(&self.reasons).unwrap_or_default()
     }
+
+    pub fn is_timed_out(&self, current_time: i64) -> bool {
+        (self.status == "pending" || self.status == "committing")
+            && current_time - self.created_at >= crate::policy::REVIEW_TIMEOUT_SECS
+    }
+
+    pub fn external_status(&self, current_time: i64) -> &'static str {
+        if self.is_timed_out(current_time) {
+            "timed_out"
+        } else {
+            match self.status.as_str() {
+                "committing" => "pending",
+                "approved" => "approved",
+                "rejected" => "rejected",
+                _ => "pending",
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ReviewVote {
+    pub id: i64,
+    pub review_id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub agent_provider: String,
+    pub decision: String,
+    pub reason: Option<String>,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -128,11 +164,16 @@ pub struct NewReview<'a> {
     pub repo_id: i64,
     pub agent_id: &'a str,
     pub agent_name: &'a str,
+    pub author_provider: &'a str,
     pub action: &'a str,
     pub summary: &'a str,
     pub reasons: &'a [String],
     pub commit_message: &'a str,
     pub base_head: &'a str,
+    pub required_approvals: i64,
+    pub require_cross_provider: bool,
+    pub bulk_destructive: bool,
+    pub proposer_reason: Option<&'a str>,
 }
 
 pub struct NewReviewItem {
@@ -673,6 +714,21 @@ impl Store {
 
     // ---- reviews ----
 
+    /// Active (non-revoked) peer agents in `org_id` other than `exclude_agent_id`.
+    pub async fn active_peers(
+        &self,
+        org_id: &str,
+        exclude_agent_id: &str,
+    ) -> sqlx::Result<Vec<Agent>> {
+        sqlx::query_as(
+            "select * from agents where org_id = ? and id != ? and revoked_at is null order by name",
+        )
+        .bind(org_id)
+        .bind(exclude_agent_id)
+        .fetch_all(&self.pool)
+        .await
+    }
+
     pub async fn create_review(
         &self,
         r: NewReview<'_>,
@@ -683,19 +739,24 @@ impl Store {
         let reasons_json = serde_json::to_string(r.reasons).unwrap_or_else(|_| "[]".into());
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "insert into reviews (id, org_id, repo_id, agent_id, agent_name, action, summary, reasons, commit_message, base_head, status, created_at) \
-             values (?,?,?,?,?,?,?,?,?,?,'pending',?)",
+            "insert into reviews (id, org_id, repo_id, agent_id, agent_name, author_provider, action, summary, reasons, commit_message, base_head, status, required_approvals, require_cross_provider, bulk_destructive, proposer_reason, created_at) \
+             values (?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?)",
         )
         .bind(&id)
         .bind(r.org_id)
         .bind(r.repo_id)
         .bind(r.agent_id)
         .bind(r.agent_name)
+        .bind(r.author_provider)
         .bind(r.action)
         .bind(r.summary)
         .bind(&reasons_json)
         .bind(r.commit_message)
         .bind(r.base_head)
+        .bind(r.required_approvals)
+        .bind(r.require_cross_provider as i64)
+        .bind(r.bulk_destructive as i64)
+        .bind(r.proposer_reason)
         .bind(t)
         .execute(&mut *tx)
         .await?;
@@ -746,6 +807,26 @@ impl Store {
         .await
     }
 
+    /// Pending reviews in `org_id` that need a vote from `peer_agent_id`
+    /// (authored by another agent, and this peer hasn't voted yet).
+    pub async fn pending_reviews_for_peer(
+        &self,
+        org_id: &str,
+        peer_agent_id: &str,
+    ) -> sqlx::Result<Vec<Review>> {
+        sqlx::query_as(
+            "select * from reviews r \
+             where r.org_id = ? and r.status = 'pending' and r.agent_id != ? \
+               and not exists (select 1 from review_votes v where v.review_id = r.id and v.agent_id = ?) \
+             order by r.created_at asc limit 50",
+        )
+        .bind(org_id)
+        .bind(peer_agent_id)
+        .bind(peer_agent_id)
+        .fetch_all(&self.pool)
+        .await
+    }
+
     pub async fn pending_review_count(&self, org_id: &str) -> sqlx::Result<i64> {
         let row: (i64,) =
             sqlx::query_as("select count(*) from reviews where org_id = ? and status = 'pending'")
@@ -753,6 +834,66 @@ impl Store {
                 .fetch_one(&self.pool)
                 .await?;
         Ok(row.0)
+    }
+
+    /// Pending reviews that exceeded the 24h peer-review window (surfaced passively to the owner).
+    pub async fn timed_out_review_count(&self, org_id: &str) -> sqlx::Result<i64> {
+        let cutoff = now() - crate::policy::REVIEW_TIMEOUT_SECS;
+        let row: (i64,) = sqlx::query_as(
+            "select count(*) from reviews where org_id = ? and status = 'pending' and created_at <= ?",
+        )
+        .bind(org_id)
+        .bind(cutoff)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.0)
+    }
+
+    /// Test helper: adjust a review's created_at timestamp (e.g. to simulate 24h timeout).
+    pub async fn set_review_created_at(&self, id: &str, at: i64) -> sqlx::Result<()> {
+        sqlx::query("update reviews set created_at = ? where id = ?")
+            .bind(at)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Record one immutable peer vote. Returns `false` if this agent already voted on this review.
+    pub async fn add_review_vote(
+        &self,
+        review_id: &str,
+        agent_id: &str,
+        agent_name: &str,
+        agent_provider: &str,
+        decision: &str,
+        reason: Option<&str>,
+    ) -> sqlx::Result<bool> {
+        let r = sqlx::query(
+            "insert into review_votes (review_id, agent_id, agent_name, agent_provider, decision, reason, created_at) \
+             values (?,?,?,?,?,?,?)",
+        )
+        .bind(review_id)
+        .bind(agent_id)
+        .bind(agent_name)
+        .bind(agent_provider)
+        .bind(decision)
+        .bind(reason)
+        .bind(now())
+        .execute(&self.pool)
+        .await;
+        match r {
+            Ok(_) => Ok(true),
+            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn review_votes(&self, review_id: &str) -> sqlx::Result<Vec<ReviewVote>> {
+        sqlx::query_as("select * from review_votes where review_id = ? order by id")
+            .bind(review_id)
+            .fetch_all(&self.pool)
+            .await
     }
 
     /// Atomically claim a pending review for commit (`pending` -> `committing`).
@@ -785,12 +926,14 @@ impl Store {
         id: &str,
         org_id: &str,
         commit_sha: &str,
+        decided_by: &str,
     ) -> sqlx::Result<bool> {
         let r = sqlx::query(
-            "update reviews set status = 'approved', decided_at = ?, commit_sha = ? \
+            "update reviews set status = 'approved', decided_at = ?, decided_by = ?, commit_sha = ? \
              where id = ? and org_id = ? and status = 'committing'",
         )
         .bind(now())
+        .bind(decided_by)
         .bind(commit_sha)
         .bind(id)
         .bind(org_id)
@@ -803,13 +946,37 @@ impl Store {
         &self,
         id: &str,
         org_id: &str,
+        decided_by: &str,
         note: Option<&str>,
     ) -> sqlx::Result<bool> {
         let r = sqlx::query(
-            "update reviews set status = 'rejected', decided_at = ?, decision_note = ? \
+            "update reviews set status = 'rejected', decided_at = ?, decided_by = ?, decision_note = ? \
              where id = ? and org_id = ? and status = 'pending'",
         )
         .bind(now())
+        .bind(decided_by)
+        .bind(note)
+        .bind(id)
+        .bind(org_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    /// Mark a claimed review rejected (used when peer approval discovers stale main / expired blob).
+    pub async fn reject_claimed_review(
+        &self,
+        id: &str,
+        org_id: &str,
+        decided_by: &str,
+        note: Option<&str>,
+    ) -> sqlx::Result<bool> {
+        let r = sqlx::query(
+            "update reviews set status = 'rejected', decided_at = ?, decided_by = ?, decision_note = ? \
+             where id = ? and org_id = ? and status = 'committing'",
+        )
+        .bind(now())
+        .bind(decided_by)
         .bind(note)
         .bind(id)
         .bind(org_id)

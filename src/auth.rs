@@ -20,7 +20,11 @@ pub const API_KEY_TTL: i64 = 90 * 86400;
 #[derive(Debug, Clone)]
 pub enum Who {
     Owner,
-    Agent { id: String, name: String },
+    Agent {
+        id: String,
+        name: String,
+        provider: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +184,7 @@ async fn agent_principal(
         who: Who::Agent {
             id: agent.id,
             name: agent.name,
+            provider: agent.provider,
         },
         csrf,
     })

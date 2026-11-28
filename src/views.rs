@@ -2,8 +2,8 @@
 //! and submit every page.
 
 use crate::repo::{Entry, EntryKind};
-use crate::review::ReviewItemPreview;
-use crate::store::{Agent, AuditRow, Org, Review};
+use crate::review::{PeerReviewEntry, ReviewItemPreview};
+use crate::store::{Agent, AuditRow, Org, Review, ReviewVote};
 use crate::undo::UndoPlan;
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 
@@ -214,7 +214,7 @@ pub struct Dashboard<'a> {
     pub agents: &'a [Agent],
     pub recent: &'a [AuditRow],
     pub head: Option<&'a str>,
-    pub pending_reviews: i64,
+    pub timed_out_reviews: i64,
 }
 
 pub fn dashboard(d: Dashboard) -> Markup {
@@ -229,8 +229,8 @@ pub fn dashboard(d: Dashboard) -> Markup {
                 Some(repo) => p class="ok" { "Repo: " code { (repo) } @if let Some(h) = d.head { " · head " code { (short(h)) } } }
                 None => p class="note" { "Memory isn't connected to a repo yet. " a href="/setup" { "Finish setup" } "." }
             }
-            @if d.pending_reviews > 0 {
-                p class="note" { (d.pending_reviews) " agent write(s) waiting for review. " a href="/reviews" { "Review now" } "." }
+            @if d.timed_out_reviews > 0 {
+                p class="note" { (d.timed_out_reviews) " review(s) timed out waiting for peer agents (24h+). " a href="/reviews" { "Inspect" } "." }
             }
             h2 { "Agents" }
             @if d.agents.is_empty() { p { "None yet. " a href="/agents" { "Add one" } "." } }
@@ -568,8 +568,8 @@ pub fn review_queued(
         Some(&format!("/fs/{}", parent_dir(path))),
         Some(crumbs(path)),
         html! {
-            h1 { "Waiting for owner review" }
-            p.note { "Nothing changed yet. This write to " code { (path) } " requires owner approval before landing in memory." }
+            h1 { "Waiting for peer review" }
+            p.note { "Nothing changed yet. This write to " code { (path) } " is waiting for peer-agent approval before landing in memory." }
             @if !reasons.is_empty() {
                 p { "Why: " (reasons.join(", ")) "." }
             }
@@ -579,26 +579,85 @@ pub fn review_queued(
     )
 }
 
-pub fn reviews_list(reviews: &[Review]) -> Markup {
+fn quorum_label(rev: &Review) -> String {
+    let base = if rev.required_approvals == 1 {
+        "1 peer".to_owned()
+    } else {
+        format!("{} peers", rev.required_approvals)
+    };
+    if rev.require_cross_provider != 0 {
+        format!("{base} (cross-provider)")
+    } else {
+        base
+    }
+}
+
+fn review_items_markup(items: &[ReviewItemPreview]) -> Markup {
+    html! {
+        @for item in items {
+            h3 {
+                (item.op) " " code { (item.path) }
+                @if let Some(from) = &item.from_path { " (from " code { (from) } ")" }
+            }
+            @if let Some(c) = &item.conflict {
+                p.note { "Conflict: " (c) }
+            }
+            @for m in &item.masked {
+                p { "Masked " (m.kind) " on line " (m.line) "." }
+            }
+            @if item.missing_blob {
+                p.note { "Staged content expired in the repository." }
+            } @else if item.binary {
+                p { "Binary file, " (item.size) " bytes (not shown inline)." }
+            } @else if let Some(diff) = &item.diff {
+                pre { (diff) }
+            }
+        }
+    }
+}
+
+fn review_votes_markup(votes: &[ReviewVote]) -> Markup {
+    html! {
+        @if !votes.is_empty() {
+            h2 { "Peer votes" }
+            table {
+                tr { th { "When (UTC)" } th { "Agent" } th { "Decision" } th { "Reason" } }
+                @for v in votes {
+                    tr {
+                        td { (fmt_time(v.created_at)) }
+                        td { (v.agent_name) " (" (v.agent_provider) ")" }
+                        td { (v.decision) }
+                        td { (v.reason.as_deref().unwrap_or("")) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn reviews_list(reviews: &[Review], now: i64) -> Markup {
     page(
         "Reviews",
         Some("/"),
         Some(admin_nav()),
         html! {
             h1 { "Reviews" }
-            p { "High-impact agent writes wait here until you approve or reject them. Nothing changes on main until approved." }
+            p { "High-impact agent writes are reviewed by peer agents automatically. Pending reviews unreviewed after 24h appear as timed out; you can inspect or override any review here." }
             @if reviews.is_empty() {
                 p { "No reviews yet." }
             } @else {
                 table {
-                    tr { th { "When (UTC)" } th { "Agent" } th { "Change" } th { "Why" } th { "Status" } th {} }
+                    tr { th { "When (UTC)" } th { "Agent" } th { "Change" } th { "Why" } th { "Quorum" } th { "Status" } th { "Decided by" } th {} }
                     @for r in reviews {
+                        @let st = r.external_status(now);
                         tr {
                             td { (fmt_time(r.created_at)) }
                             td { (r.agent_name) }
                             td { (r.summary) }
                             td { (r.reason_list().join(", ")) }
-                            td { (if r.status == "committing" { "pending" } else { r.status.as_str() }) }
+                            td { (quorum_label(r)) }
+                            td { (if st == "timed_out" { "timed out (24h+)" } else { st }) }
+                            td { (r.decided_by.as_deref().unwrap_or("—")) }
                             td { a href={ "/reviews/" (r.id) } title="Inspect review" { "↗" } }
                         }
                     }
@@ -611,15 +670,13 @@ pub fn reviews_list(reviews: &[Review]) -> Markup {
 pub fn review_detail(
     rev: &Review,
     items: &[ReviewItemPreview],
+    votes: &[ReviewVote],
     warnings: &[String],
     can_approve: bool,
+    now: i64,
     csrf: &str,
 ) -> Markup {
-    let status = if rev.status == "committing" {
-        "pending"
-    } else {
-        rev.status.as_str()
-    };
+    let status = rev.external_status(now);
     page(
         &format!("Review {}", rev.id),
         Some("/reviews"),
@@ -627,38 +684,26 @@ pub fn review_detail(
         html! {
             h1 { "Review: " (rev.summary) }
             p {
-                "Agent: " strong { (rev.agent_name) }
+                "Agent: " strong { (rev.agent_name) } " (" (rev.author_provider) ")"
                 " · queued " (fmt_time(rev.created_at)) " UTC"
-                " · status: " strong { (status) }
+                " · quorum: " (quorum_label(rev))
+                " · status: " strong { (if status == "timed_out" { "timed out (24h+)" } else { status }) }
+                @if let Some(by) = &rev.decided_by { " · by " (by) }
                 @if let Some(sha) = &rev.commit_sha { " · commit " code { (short(sha)) } }
             }
             p { "Why: " (rev.reason_list().join(", ")) "." }
+            @if let Some(pr) = &rev.proposer_reason {
+                p { "Proposer note: " (pr) }
+            }
             @if let Some(note) = &rev.decision_note {
                 p.note { "Note: " (note) }
             }
             @for w in warnings {
                 p.note { (w) }
             }
-            @for item in items {
-                h3 {
-                    (item.op) " " code { (item.path) }
-                    @if let Some(from) = &item.from_path { " (from " code { (from) } ")" }
-                }
-                @if let Some(c) = &item.conflict {
-                    p.note { "Conflict: " (c) }
-                }
-                @for m in &item.masked {
-                    p { "Masked " (m.kind) " on line " (m.line) "." }
-                }
-                @if item.missing_blob {
-                    p.note { "Staged content expired in the repository." }
-                } @else if item.binary {
-                    p { "Binary file, " (item.size) " bytes (not shown inline)." }
-                } @else if let Some(diff) = &item.diff {
-                    pre { (diff) }
-                }
-            }
-            @if status == "pending" {
+            (review_votes_markup(votes))
+            (review_items_markup(items))
+            @if status == "pending" || status == "timed_out" {
                 hr;
                 form method="post" action={ "/reviews/" (rev.id) "/approve" } style="display:inline-block;margin-right:.5rem" {
                     input type="hidden" name="csrf" value=(csrf);
@@ -675,25 +720,110 @@ pub fn review_detail(
     )
 }
 
-pub fn review_status(rev: &Review, status: &str, paths: &[&str]) -> Markup {
+pub fn peer_reviews_list(entries: &[PeerReviewEntry], csrf: &str, now: i64) -> Markup {
+    page(
+        "Pending peer reviews",
+        Some("/fs/"),
+        None,
+        html! {
+            h1 { "Pending peer reviews" }
+            @if entries.is_empty() {
+                p { "No reviews waiting for your vote." }
+            } @else {
+                @for entry in entries {
+                    @let rev = &entry.review;
+                    hr;
+                    h2 { a href={ "/reviews/" (rev.id) "/peer" } { (rev.summary) } }
+                    p {
+                        "From " strong { (rev.agent_name) } " (" (rev.author_provider) ")"
+                        " · queued " (fmt_time(rev.created_at)) " UTC"
+                        " · quorum: " (quorum_label(rev))
+                        @if rev.is_timed_out(now) { " · timed out (24h+)" }
+                    }
+                    p { "Why: " (rev.reason_list().join(", ")) "." }
+                    @if let Some(pr) = &rev.proposer_reason { p { "Proposer note: " (pr) } }
+                    @for w in &entry.warnings { p.note { (w) } }
+                    (review_votes_markup(&entry.votes))
+                    (review_items_markup(&entry.items))
+                    form method="post" action={ "/reviews/" (rev.id) "/vote" } {
+                        input type="hidden" name="csrf" value=(csrf);
+                        p { input name="reason" placeholder="Short reason (required for reject)"; }
+                        p {
+                            button name="decision" value="approve" { "Approve" }
+                            " "
+                            button name="decision" value="reject" { "Reject" }
+                        }
+                    }
+                }
+            }
+        },
+    )
+}
+
+pub fn peer_review_detail(
+    rev: &Review,
+    items: &[ReviewItemPreview],
+    votes: &[ReviewVote],
+    warnings: &[String],
+    already_voted: bool,
+    now: i64,
+    csrf: &str,
+) -> Markup {
+    let status = rev.external_status(now);
+    page(
+        &format!("Peer review {}", rev.id),
+        Some("/reviews/pending"),
+        None,
+        html! {
+            h1 { "Peer review: " (rev.summary) }
+            p {
+                "From " strong { (rev.agent_name) } " (" (rev.author_provider) ")"
+                " · quorum: " (quorum_label(rev))
+                " · status: " strong { (status) }
+            }
+            p { "Why: " (rev.reason_list().join(", ")) "." }
+            @if let Some(pr) = &rev.proposer_reason { p { "Proposer note: " (pr) } }
+            @for w in warnings { p.note { (w) } }
+            (review_votes_markup(votes))
+            (review_items_markup(items))
+            @if already_voted {
+                p.ok { "You already voted on this review." }
+            } @else if status == "pending" || status == "timed_out" {
+                hr;
+                form method="post" action={ "/reviews/" (rev.id) "/vote" } {
+                    input type="hidden" name="csrf" value=(csrf);
+                    p { input name="reason" placeholder="Short reason"; }
+                    p {
+                        button name="decision" value="approve" { "Approve" }
+                        " "
+                        button name="decision" value="reject" { "Reject" }
+                    }
+                }
+            }
+        },
+    )
+}
+
+pub fn review_status(rev: &Review, status: &str, paths: &[&str], votes: &[ReviewVote]) -> Markup {
     page(
         &format!("Review {}", rev.id),
         Some("/fs/"),
         None,
         html! {
             h1 { "Review " code { (rev.id) } }
-            p { "Status: " strong { (status) } }
+            p { "Status: " strong { (status) } " · quorum: " (quorum_label(rev)) }
             p { "Change: " (rev.summary) }
             p { "Why: " (rev.reason_list().join(", ")) "." }
             @if !paths.is_empty() {
                 p { "Paths: " code { (paths.join(", ")) } }
             }
             @if let Some(sha) = &rev.commit_sha {
-                p.ok { "Approved and committed at cursor " code { (sha) } "." }
+                p.ok { "Approved" @if let Some(by) = &rev.decided_by { " by " (by) } " and committed at cursor " code { (sha) } "." }
             }
             @if let Some(note) = &rev.decision_note {
-                p.note { "Owner note: " (note) }
+                p.note { "Note: " (note) }
             }
+            (review_votes_markup(votes))
         },
     )
 }

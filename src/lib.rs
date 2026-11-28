@@ -74,6 +74,9 @@ pub fn router(st: Shared) -> Router {
             )),
         )
         .route("/changes", get(changes::changes))
+        .route("/reviews/pending", get(review::peer_pending))
+        .route("/reviews/{id}/peer", get(review::peer_detail))
+        .route("/reviews/{id}/vote", post(review::vote))
         .route("/reviews/{id}/status", get(review::status))
         .route("/whoami", get(login::whoami))
         .route("/prompts/onboard", get(prompts::onboard_route))

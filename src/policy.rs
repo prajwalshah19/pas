@@ -3,8 +3,12 @@
 use crate::auth::Who;
 use crate::error::{ApiError, ApiResult};
 
-/// A single agent request changing or deleting more than this many existing files waits for owner review.
+/// A single agent request changing or deleting more than this many existing files waits for peer review.
 pub const BULK_MODIFY_THRESHOLD: usize = 20;
+/// Deleting more than this many files in a single request counts as bulk destructive (2-peer quorum when available).
+pub const BULK_DELETE_THRESHOLD: usize = 5;
+/// After 24 hours without reaching quorum, a pending review surfaces passively on `/reviews` and Home.
+pub const REVIEW_TIMEOUT_SECS: i64 = 24 * 3600;
 
 /// Root instruction files (`README.md` and `AGENTS.md`) that only the owner can mutate.
 /// Nested hubs like `people/README.md` or `sources/google-drive/README.md` are not root files.
@@ -76,6 +80,45 @@ pub fn review_reasons(who: &Who, items: &[ProposedChange<'_>]) -> Vec<String> {
     reasons
 }
 
+/// True when a request changes >20 existing files or deletes >5 files (bulk destructive tier).
+pub fn is_bulk_destructive(items: &[ProposedChange<'_>]) -> bool {
+    let existing_touched = items.iter().filter(|i| i.existed_before).count();
+    let deletes = items.iter().filter(|i| i.is_delete && !i.is_move).count();
+    existing_touched > BULK_MODIFY_THRESHOLD || deletes > BULK_DELETE_THRESHOLD
+}
+
+/// Peer consensus quorum for a high-impact agent write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quorum {
+    pub required_approvals: i64,
+    pub require_cross_provider: bool,
+}
+
+/// Compute the required peer quorum given the author's provider and the providers of all other
+/// active agents in the org.
+///
+/// Returns `None` for a single-agent org (`peer_providers.is_empty()`), meaning the write
+/// auto-commits directly rather than waiting for the human owner.
+pub fn quorum_for_peers(
+    author_provider: &str,
+    peer_providers: &[&str],
+    bulk_destructive: bool,
+) -> Option<Quorum> {
+    if peer_providers.is_empty() {
+        return None;
+    }
+    let required_approvals = if bulk_destructive && peer_providers.len() >= 2 {
+        2
+    } else {
+        1
+    };
+    let require_cross_provider = peer_providers.iter().any(|p| *p != author_provider);
+    Some(Quorum {
+        required_approvals,
+        require_cross_provider,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,6 +127,7 @@ mod tests {
         Who::Agent {
             id: "agt_1".into(),
             name: "grok".into(),
+            provider: "grok".into(),
         }
     }
 
@@ -167,5 +211,52 @@ mod tests {
         );
         // Owner never triggers review.
         assert!(review_reasons(&Who::Owner, &twenty_one).is_empty());
+    }
+
+    #[test]
+    fn peer_quorum_scales_with_peers_and_provider_diversity() {
+        // Single-agent org auto-commits directly.
+        assert_eq!(quorum_for_peers("instinct", &[], false), None);
+        assert_eq!(quorum_for_peers("instinct", &[], true), None);
+
+        // 2-agent org (1 peer) always needs 1 approval; cross-provider required if peer differs.
+        assert_eq!(
+            quorum_for_peers("instinct", &["muse"], false),
+            Some(Quorum {
+                required_approvals: 1,
+                require_cross_provider: true,
+            })
+        );
+        assert_eq!(
+            quorum_for_peers("instinct", &["muse"], true),
+            Some(Quorum {
+                required_approvals: 1,
+                require_cross_provider: true,
+            })
+        );
+
+        // 3+ agent org (2+ peers): 1 for normal high-impact, 2 for bulk destructive.
+        assert_eq!(
+            quorum_for_peers("instinct", &["instinct", "muse"], false),
+            Some(Quorum {
+                required_approvals: 1,
+                require_cross_provider: true,
+            })
+        );
+        assert_eq!(
+            quorum_for_peers("instinct", &["instinct", "muse"], true),
+            Some(Quorum {
+                required_approvals: 2,
+                require_cross_provider: true,
+            })
+        );
+        // Same-provider peers only: cross-provider not required.
+        assert_eq!(
+            quorum_for_peers("other", &["other", "other"], true),
+            Some(Quorum {
+                required_approvals: 2,
+                require_cross_provider: false,
+            })
+        );
     }
 }
