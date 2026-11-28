@@ -1,13 +1,13 @@
 //! `GET /changes?since=<cursor>`: what changed between two points in history.
 
-use crate::auth::Principal;
+use crate::auth::{Principal, Who};
 use crate::error::{ApiError, ApiResult};
 use crate::repo::{ChangeStatus, ChangedFile, CommitInfo, Compare};
 use crate::state::{Shared, cache_put};
 use crate::types::is_hidden;
 use crate::web::{Fmt, negotiate, text, with_cursor};
 use axum::extract::{Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue};
 use axum::response::Response;
 use serde::Deserialize;
 use serde_json::json;
@@ -44,7 +44,7 @@ pub async fn changes(
         json
     );
     let cached = st.changes_cache.lock().unwrap().get(&key).cloned();
-    let (body, content_type) = match cached {
+    let (mut body, content_type) = match cached {
         Some(v) => v,
         None => {
             let (files, commits) = match &since {
@@ -78,6 +78,57 @@ pub async fn changes(
             v
         }
     };
+
+    // Piggyback per-agent peer reviews outside the shared cache so scheduled GET /changes
+    // reliably signals peers without leaking an agent's own pending writes back to itself.
+    let pending_count = if let Who::Agent { id: caller_id, .. } = &p.who {
+        let pending = st
+            .store
+            .pending_reviews_for_peer(&p.org.id, caller_id)
+            .await?;
+        let n = pending.len();
+        if n > 0 {
+            if content_type == "json" {
+                if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&body) {
+                    v["pending_reviews"] = json!(
+                        pending
+                            .iter()
+                            .map(|r| json!({
+                                "id": r.id,
+                                "agent": r.agent_name,
+                                "summary": r.summary,
+                                "reasons": r.reason_list(),
+                                "proposer_reason": r.proposer_reason,
+                                "required_approvals": r.required_approvals,
+                                "require_cross_provider": r.require_cross_provider != 0,
+                                "peer_url": format!("/reviews/{}/peer", r.id),
+                                "vote_url": format!("/reviews/{}/vote", r.id),
+                            }))
+                            .collect::<Vec<_>>()
+                    );
+                    body = v.to_string();
+                }
+            } else {
+                let cursor_line = format!("cursor: {head}\n");
+                let notice =
+                    format!("pending_reviews: {n} (review and vote at GET /reviews/pending)\n");
+                if let Some(prefix) = body.strip_suffix(&cursor_line) {
+                    body = format!("{prefix}{notice}{cursor_line}");
+                } else {
+                    body.push_str(&notice);
+                }
+            }
+        } else if content_type == "json"
+            && let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&body)
+        {
+            v["pending_reviews"] = json!([]);
+            body = v.to_string();
+        }
+        n
+    } else {
+        0
+    };
+
     st.store
         .audit(
             &p.org.id,
@@ -93,7 +144,13 @@ pub async fn changes(
     } else {
         "text/plain; charset=utf-8"
     };
-    Ok(with_cursor(text(body, ct), &head))
+    let mut resp = with_cursor(text(body, ct), &head);
+    if pending_count > 0
+        && let Ok(v) = HeaderValue::from_str(&pending_count.to_string())
+    {
+        resp.headers_mut().insert("x-pending-reviews", v);
+    }
+    Ok(resp)
 }
 
 fn render(

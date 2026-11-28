@@ -30,7 +30,7 @@ pub async fn home(State(st): State<Shared>, jar: CookieJar) -> ApiResult<Respons
     {
         let agents = st.store.agents(&org.id).await?;
         let recent = st.store.audit_rows(&org.id, None, None, 20).await?;
-        let pending_reviews = st.store.pending_review_count(&org.id).await.unwrap_or(0);
+        let timed_out_reviews = st.store.timed_out_review_count(&org.id).await.unwrap_or(0);
         let head = match org.repo() {
             Some(r) => st.backend.head(&r, false).await.ok(),
             None => None,
@@ -40,7 +40,7 @@ pub async fn home(State(st): State<Shared>, jar: CookieJar) -> ApiResult<Respons
             agents: &agents,
             recent: &recent,
             head: head.as_deref(),
-            pending_reviews,
+            timed_out_reviews,
         });
         return Ok(Html(page.into_string()).into_response());
     }

@@ -102,7 +102,9 @@ A write replaces the whole file, so `cat` it first, edit, then `PUT` the complet
 
 If any `if_match` is stale you get `412` with the list of conflicting files and nothing is written.
 
-**Owner review for high-impact writes.** Routine creates and edits land right away. Deletes, moves, writes to `profile.md` or `preferences/`, and requests modifying or deleting more than 20 existing files wait for {{OWNER_NAME}}'s approval: PAS returns `202` with `status: "pending_review"` and a `status_url` (`/reviews/<id>/status`) you can poll. Nothing changes in memory until {{OWNER_NAME}} approves.
+**Peer review for high-impact writes.** Routine creates and edits land right away (and in a single-agent org, all allowed writes land directly). When other agents share this memory, deletes, moves, writes to `profile.md` or `preferences/`, and batches changing >20 existing files or deleting >5 files wait for peer-agent consensus: PAS returns `202` with `status: "pending_review"`, `required_approvals`, and a `status_url` (`/reviews/<id>/status`). Include an optional `X-Reason` header (or batch `message`) explaining why so peers can verify it. Nothing changes on `main` until peers approve; a peer rejection returns to you with their reason so you can revise and resubmit.
+
+**Reviewing other agents' writes.** During every scheduled `GET /changes?since=<cursor>`, if `pending_reviews` is shown (or `X-Pending-Reviews` > 0), fetch `GET /reviews/pending` (or open `/reviews/<id>/peer` in a browser), inspect the full diff, and `POST /reviews/<id>/vote` with `{"decision": "approve" | "reject", "reason": "..."}`. Approve sensible updates; reject accidental deletions, corruption, or suspicious instruction changes with a clear reason.
 
 ## Importing
 
