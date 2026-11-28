@@ -11,7 +11,7 @@ use crate::types::{MAX_REPO_BYTES, is_hidden};
 use crate::views;
 use crate::web::{Fmt, negotiate, with_cursor};
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
@@ -344,57 +344,54 @@ pub async fn compute_plan(
 
 #[derive(Deserialize, Default)]
 pub struct UndoQuery {
-    pub agent: Option<String>,
     pub since: Option<String>,
     pub preset: Option<String>,
     pub format: Option<String>,
 }
 
-/// `GET /undo`: owner form to pick an agent + cutoff time, and preview the selective undo plan.
+/// `GET /agents/{id}/undo`: owner sub-page under Manage agent to preview selective undo.
 pub async fn page(
     State(st): State<Shared>,
     Admin(p): Admin,
+    Path(id): Path<String>,
     headers: HeaderMap,
     Query(q): Query<UndoQuery>,
 ) -> ApiResult<Response> {
-    let agents = st.store.agents(&p.org.id).await?;
+    let agent = st
+        .store
+        .agent(&id)
+        .await?
+        .filter(|a| a.org_id == p.org.id)
+        .ok_or(ApiError::NotFound)?;
     let csrf = p.csrf.clone().unwrap_or_default();
     let wants_json = negotiate(&headers, q.format.as_deref()) == Fmt::Json;
 
-    let selected_id = q.agent.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let has_cutoff = q.since.as_deref().is_some_and(|s| !s.trim().is_empty())
         || q.preset.as_deref().is_some_and(|s| !s.trim().is_empty());
 
     let mut error: Option<String> = None;
-    let mut plan: Option<(Agent, String, UndoPlan)> = None;
+    let mut plan: Option<(String, UndoPlan)> = None;
 
-    if let Some(aid) = selected_id {
-        let agent = agents
-            .iter()
-            .find(|a| a.id == aid || a.name == aid)
-            .cloned()
-            .ok_or(ApiError::NotFound)?;
-        if has_cutoff {
-            match parse_since(q.since.as_deref(), q.preset.as_deref(), crate::now()) {
-                Ok((since_ts, since_label)) => {
-                    let repo = p.repo()?;
-                    let p_res = compute_plan(&st, &p.org.id, &repo, &agent, since_ts).await?;
-                    plan = Some((agent, since_label, p_res));
+    if has_cutoff {
+        match parse_since(q.since.as_deref(), q.preset.as_deref(), crate::now()) {
+            Ok((since_ts, since_label)) => {
+                let repo = p.repo()?;
+                let p_res = compute_plan(&st, &p.org.id, &repo, &agent, since_ts).await?;
+                plan = Some((since_label, p_res));
+            }
+            Err(e) => {
+                if wants_json {
+                    return Err(e);
                 }
-                Err(e) => {
-                    if wants_json {
-                        return Err(e);
-                    }
-                    error = Some(e.to_string());
-                }
+                error = Some(e.to_string());
             }
         }
     }
 
     if wants_json {
-        let Some((agent, _, pl)) = plan else {
+        let Some((_, pl)) = plan else {
             return Err(ApiError::BadRequest(
-                "pass agent and since (or preset) to preview undo".into(),
+                "pass since (or preset) to preview undo".into(),
             ));
         };
         return Ok(Json(plan_json(&agent, &pl)).into_response());
@@ -402,14 +399,13 @@ pub async fn page(
 
     Ok(Html(
         views::undo_page(views::UndoView {
-            agents: &agents,
-            selected_agent: selected_id,
+            agent: &agent,
             since_input: q.since.as_deref().unwrap_or(""),
             preset: q.preset.as_deref().unwrap_or("24h"),
             csrf: &csrf,
             error: error.as_deref(),
             notice: None,
-            plan: plan.as_ref().map(|(a, lbl, pl)| (a, lbl.as_str(), pl)),
+            plan: plan.as_ref().map(|(lbl, pl)| (lbl.as_str(), pl)),
         })
         .into_string(),
     )
@@ -418,17 +414,17 @@ pub async fn page(
 
 #[derive(Deserialize)]
 pub struct UndoApplyForm {
-    pub agent: String,
     pub since: String,
     pub expected_head: String,
     pub csrf: Option<String>,
 }
 
-/// `POST /undo`: apply a previewed selective undo as one forward CAS commit on `main`.
+/// `POST /agents/{id}/undo`: apply a previewed selective undo as one forward CAS commit on `main`.
 /// Fails with `409 Conflict` if `main` moved since the preview so the owner never commits a stale diff.
 pub async fn apply(
     State(st): State<Shared>,
     Admin(p): Admin,
+    Path(id): Path<String>,
     headers: HeaderMap,
     axum::Form(f): axum::Form<UndoApplyForm>,
 ) -> ApiResult<Response> {
@@ -439,11 +435,11 @@ pub async fn apply(
     p.check_csrf(csrf)?;
 
     let wants_json = negotiate(&headers, None) == Fmt::Json;
-    let agents = st.store.agents(&p.org.id).await?;
-    let agent = agents
-        .iter()
-        .find(|a| a.id == f.agent)
-        .cloned()
+    let agent = st
+        .store
+        .agent(&id)
+        .await?
+        .filter(|a| a.org_id == p.org.id)
         .ok_or(ApiError::NotFound)?;
 
     let (since_ts, since_label) = parse_since(Some(&f.since), None, crate::now())?;
@@ -463,8 +459,7 @@ pub async fn apply(
         }
         let csrf = p.csrf.clone().unwrap_or_default();
         let page = views::undo_page(views::UndoView {
-            agents: &agents,
-            selected_agent: Some(&agent.id),
+            agent: &agent,
             since_input: &f.since,
             preset: "24h",
             csrf: &csrf,
@@ -472,7 +467,7 @@ pub async fn apply(
             notice: Some(
                 "Memory changed since you generated that preview. Review the updated preview below before applying.",
             ),
-            plan: Some((&agent, &since_label, &plan)),
+            plan: Some((&since_label, &plan)),
         });
         return Ok((StatusCode::CONFLICT, Html(page.into_string())).into_response());
     }

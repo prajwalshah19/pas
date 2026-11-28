@@ -37,10 +37,6 @@ pub enum ApiError {
     RateLimited { retry_after: u64 },
     #[error("server or GitHub busy")]
     Busy { retry_after: u64 },
-    #[error("authorization pending")]
-    AuthorizationPending,
-    #[error("polling too fast")]
-    SlowDown,
     #[error("{0}")]
     Gone(String),
     #[error("memory is not set up yet; the admin needs to finish setup")]
@@ -66,8 +62,6 @@ impl ApiError {
             BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
             RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
             Busy { .. } => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
-            AuthorizationPending => (StatusCode::PRECONDITION_REQUIRED, "authorization_pending"),
-            SlowDown => (StatusCode::TOO_MANY_REQUESTS, "slow_down"),
             Gone(_) => (StatusCode::GONE, "expired_token"),
             SetupIncomplete => (StatusCode::CONFLICT, "setup_incomplete"),
             Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
@@ -94,7 +88,6 @@ impl IntoResponse for ApiError {
             ApiError::RateLimited { retry_after } | ApiError::Busy { retry_after } => {
                 Some(*retry_after)
             }
-            ApiError::SlowDown => Some(5),
             _ => None,
         };
         if let Some(s) = retry_after {

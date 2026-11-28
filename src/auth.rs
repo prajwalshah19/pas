@@ -1,13 +1,11 @@
-//! Who is calling. Agents authenticate with an API key, a device token, or a browser
-//! session from a vault-filled login; admins with a session from GitHub sign-in.
-//! None of these are GitHub credentials.
+//! Who is calling. Agents authenticate with a browser session from a vault-filled login or
+//! an API key; admins with a session from GitHub sign-in. None of these are GitHub credentials.
 
 use crate::crypto::{ct_eq, sha256};
 use crate::error::ApiError;
 use crate::repo::{Author, RepoRef};
 use crate::state::Shared;
 use crate::store::Org;
-use crate::types::Scope;
 use crate::web::{SESSION_COOKIE, see_other, wants_html};
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
@@ -17,7 +15,6 @@ use axum_extra::extract::CookieJar;
 
 pub const AGENT_SESSION_TTL: i64 = 30 * 86400;
 pub const ADMIN_SESSION_TTL: i64 = 12 * 3600;
-pub const DEVICE_TOKEN_TTL: i64 = 86400;
 pub const API_KEY_TTL: i64 = 90 * 86400;
 
 #[derive(Debug, Clone)]
@@ -30,7 +27,6 @@ pub enum Who {
 pub struct Principal {
     pub org: Org,
     pub who: Who,
-    pub scope: Scope,
     /// Set when authenticated by cookie: state-changing requests must echo it.
     pub csrf: Option<String>,
 }
@@ -106,9 +102,6 @@ async fn authenticate(parts: &Parts, st: &Shared) -> Result<Principal, ApiError>
         if let Some(rest) = bearer.strip_prefix("pas_") {
             return api_key_principal(st, rest).await;
         }
-        if let Some(tok) = bearer.strip_prefix("pdt_") {
-            return session_principal(st, tok, false).await;
-        }
         return Err(ApiError::Unauthorized);
     }
     let jar = CookieJar::from_headers(&parts.headers);
@@ -130,7 +123,7 @@ async fn api_key_principal(st: &Shared, rest: &str) -> Result<Principal, ApiErro
     if key.expires_at <= crate::now() {
         return Err(ApiError::Unauthorized);
     }
-    agent_principal(st, &key.agent_id, Scope::Full, None).await
+    agent_principal(st, &key.agent_id, None).await
 }
 
 async fn session_principal(
@@ -145,14 +138,7 @@ async fn session_principal(
         .ok_or(ApiError::Unauthorized)?;
     let csrf = via_cookie.then(|| s.csrf.clone());
     match s.kind.as_str() {
-        "agent" => {
-            let scope = if s.scope == "device" {
-                Scope::Device
-            } else {
-                Scope::Full
-            };
-            agent_principal(st, &s.subject_id, scope, csrf).await
-        }
+        "agent" if via_cookie => agent_principal(st, &s.subject_id, csrf).await,
         "admin" if via_cookie => {
             let org = st
                 .store
@@ -162,7 +148,6 @@ async fn session_principal(
             Ok(Principal {
                 org,
                 who: Who::Owner,
-                scope: Scope::Full,
                 csrf,
             })
         }
@@ -173,7 +158,6 @@ async fn session_principal(
 async fn agent_principal(
     st: &Shared,
     agent_id: &str,
-    scope: Scope,
     csrf: Option<String>,
 ) -> Result<Principal, ApiError> {
     let agent = st
@@ -197,7 +181,6 @@ async fn agent_principal(
             id: agent.id,
             name: agent.name,
         },
-        scope,
         csrf,
     })
 }

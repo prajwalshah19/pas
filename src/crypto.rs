@@ -34,17 +34,6 @@ pub fn generate_password() -> String {
     s.chars().take(24).collect()
 }
 
-/// Device-flow user code like `WDJB-MJHT`, from an alphabet without look-alike characters.
-pub fn user_code() -> String {
-    const ALPHABET: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ";
-    let bytes = random_bytes(8);
-    let chars: String = bytes
-        .iter()
-        .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
-        .collect();
-    format!("{}-{}", &chars[..4], &chars[4..])
-}
-
 pub fn sha256(data: &[u8]) -> Vec<u8> {
     Sha256::digest(data).to_vec()
 }
@@ -113,41 +102,6 @@ pub fn verify_github_signature(secret: &str, body: &[u8], header: &str) -> bool 
     ct_eq(&hmac_sha256(secret.as_bytes(), body), &sig)
 }
 
-pub mod totp {
-    use totp_rs::{Algorithm, TOTP};
-
-    /// 160-bit secret, as RFC 4226 recommends.
-    pub fn new_secret() -> Vec<u8> {
-        super::random_bytes(20)
-    }
-
-    fn build(secret: &[u8], account: &str) -> Option<TOTP> {
-        TOTP::new(
-            Algorithm::SHA1,
-            6,
-            1,
-            30,
-            secret.to_vec(),
-            Some("PAS".into()),
-            account.into(),
-        )
-        .ok()
-    }
-
-    /// (base32 secret, otpauth:// URI) to show once, for the agent's vault.
-    pub fn provisioning(secret: &[u8], account: &str) -> (String, String) {
-        let t = build(secret, account).expect("valid totp");
-        (t.get_secret_base32(), t.get_url())
-    }
-
-    pub fn check(secret: &[u8], account: &str, code: &str) -> bool {
-        let code: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
-        build(secret, account)
-            .map(|t| t.check_current(&code).unwrap_or(false))
-            .unwrap_or(false)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,35 +130,5 @@ mod tests {
         assert!(verify_github_signature("s3cret", b"{}", &sig));
         assert!(!verify_github_signature("other", b"{}", &sig));
         assert!(!verify_github_signature("s3cret", b"{}", "sha1=abc"));
-    }
-
-    #[test]
-    fn user_codes() {
-        let c = user_code();
-        assert_eq!(c.len(), 9);
-        assert_eq!(&c[4..5], "-");
-    }
-
-    #[test]
-    fn totp_roundtrip() {
-        let s = totp::new_secret();
-        let (b32, url) = totp::provisioning(&s, "grok@prajwal");
-        assert!(!b32.is_empty() && url.starts_with("otpauth://totp/"));
-        let t = totp_rs::TOTP::new(
-            totp_rs::Algorithm::SHA1,
-            6,
-            1,
-            30,
-            s.clone(),
-            Some("PAS".into()),
-            "grok@prajwal".into(),
-        )
-        .unwrap();
-        assert!(totp::check(
-            &s,
-            "grok@prajwal",
-            &t.generate_current().unwrap()
-        ));
-        assert!(!totp::check(&s, "grok@prajwal", "000000x"));
     }
 }

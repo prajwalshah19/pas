@@ -30,7 +30,6 @@ aes-gcm = "0.10"
 rand = "0.8"
 base64 = "0.22"
 hex = "0.4"
-totp-rs = { version = "5", features = ["otpauth"] }
 maud = "0.27"
 thiserror = "2"
 tracing = "0.1"

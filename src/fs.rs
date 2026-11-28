@@ -12,7 +12,7 @@ use crate::repo::{
 };
 use crate::state::{Shared, cache_put};
 use crate::types::{
-    MAX_BINARY_BYTES, MAX_REPO_BYTES, MAX_TEXT_BYTES, MemPath, PathKind, Scope, is_hidden,
+    MAX_BINARY_BYTES, MAX_REPO_BYTES, MAX_TEXT_BYTES, MemPath, PathKind, is_hidden,
 };
 use crate::views;
 use crate::web::{Fmt, header_str, if_match, negotiate, see_other, text, with_cursor};
@@ -292,11 +292,6 @@ pub async fn write(
             .await;
         return Err(e);
     }
-    if p.scope == Scope::Device && !matches!(op, WriteOp::Put(_)) {
-        return Err(ApiError::Forbidden(
-            "device tokens can only read and create files".into(),
-        ));
-    }
     let (op, masked) = match op {
         WriteOp::Put(content) => match prepare_content(content) {
             Ok((content, masked)) => (WriteOp::Put(content), masked),
@@ -384,11 +379,6 @@ pub async fn write(
 
         let (changes, created, summary) = match &op {
             WriteOp::Put(content) => {
-                if p.scope == Scope::Device && current.is_some() {
-                    return Err(ApiError::Forbidden(
-                        "device tokens can only create new files".into(),
-                    ));
-                }
                 if let Some(c) = &current
                     && &c.bytes == content
                 {
@@ -819,9 +809,6 @@ pub async fn edit(State(st): State<Shared>, p: Principal, uri: Uri) -> ApiResult
             "the edit page needs a browser session; API clients use PUT /fs/<path>".into(),
         ));
     };
-    if p.scope == Scope::Device {
-        return Err(ApiError::Forbidden("device tokens can't edit files".into()));
-    }
     let repo = p.repo()?;
     let path = file_path(&uri, "/edit/")?;
     crate::policy::check_agent_paths(&p.who, &[path.as_str()])?;
@@ -898,11 +885,6 @@ pub async fn batch(
         return Err(ApiError::Unprocessable(format!(
             "at most {BATCH_MAX_ITEMS} files per batch"
         )));
-    }
-    if p.scope == Scope::Device && !req.deletes.is_empty() {
-        return Err(ApiError::Forbidden(
-            "device tokens can only read and create files".into(),
-        ));
     }
 
     // Validate everything before touching the repo.
@@ -1065,11 +1047,6 @@ pub async fn batch(
             let cur = tree.get(path.as_str()).map(|(s, _)| s);
             if want.as_ref().is_some_and(|w| cur != Some(w)) {
                 conflicts.push(json!({ "path": path.as_str(), "sha": cur }));
-            }
-            if p.scope == Scope::Device && cur.is_some() {
-                return Err(ApiError::Forbidden(format!(
-                    "{path}: device tokens can only create new files"
-                )));
             }
         }
         for (path, want) in &deletes {
