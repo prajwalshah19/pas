@@ -22,6 +22,29 @@ pub fn is_review_protected_path(path: &str) -> bool {
     path == "profile.md" || path.starts_with("preferences/")
 }
 
+/// Canonical top-level directories for agent writes.
+pub const CANONICAL_TOP_DIRS: &[&str] = &[
+    "people",
+    "projects",
+    "preferences",
+    "places",
+    "accounts",
+    "timeline",
+    "threads",
+    "sources",
+];
+
+/// Canonical root files (`README.md` and `AGENTS.md` remain owner-only).
+pub const CANONICAL_ROOT_FILES: &[&str] = &["README.md", "AGENTS.md", "INDEX.md", "profile.md"];
+
+/// True if `path` falls inside the canonical memory layout.
+pub fn is_canonical_path(path: &str) -> bool {
+    match path.split_once('/') {
+        None => CANONICAL_ROOT_FILES.contains(&path),
+        Some((top, _)) => CANONICAL_TOP_DIRS.contains(&top),
+    }
+}
+
 /// Hard-denies agent mutations to root instruction files.
 pub fn check_agent_paths(who: &Who, paths: &[&str]) -> ApiResult<()> {
     if matches!(who, Who::Owner) {
@@ -33,6 +56,107 @@ pub fn check_agent_paths(who: &Who, paths: &[&str]) -> ApiResult<()> {
         ));
     }
     Ok(())
+}
+
+/// Checks root instruction protection AND canonical layout for agent write targets
+/// (`PUT`, `mv` destination, and `POST /batch` writes). Deletes and `mv` sources only need
+/// `check_agent_paths` so agents can clean up legacy non-canonical paths.
+pub fn check_agent_write_paths(who: &Who, paths: &[&str]) -> ApiResult<()> {
+    check_agent_paths(who, paths)?;
+    if matches!(who, Who::Owner) {
+        return Ok(());
+    }
+    if let Some(bad) = paths.iter().find(|p| !is_canonical_path(p)) {
+        return Err(ApiError::BadPath(format!(
+            "'{bad}' is outside the canonical layout; write under one of {} or root profile.md / INDEX.md",
+            CANONICAL_TOP_DIRS
+                .iter()
+                .map(|d| format!("{d}/"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Auto-fill missing YAML frontmatter fields (`id`, `source`, `as_of`, `status`) on agent-written
+/// Markdown notes outside `sources/`. Never touches `sources/` originals, binaries, root
+/// `README.md`/`AGENTS.md`/`INDEX.md`, or area `*/README.md` hubs.
+pub fn ensure_frontmatter(
+    path: &str,
+    actor: &str,
+    today: &str,
+    bytes: Vec<u8>,
+) -> (Vec<u8>, Vec<&'static str>) {
+    if path.starts_with("sources/")
+        || !path.ends_with(".md")
+        || matches!(path, "README.md" | "AGENTS.md" | "INDEX.md")
+        || path.ends_with("/README.md")
+    {
+        return (bytes, Vec::new());
+    }
+    let Some(text) = crate::repo::as_text(&bytes) else {
+        return (bytes, Vec::new());
+    };
+    let required: [(&'static str, &str); 4] = [
+        ("id", path),
+        ("source", actor),
+        ("as_of", today),
+        ("status", "current"),
+    ];
+
+    if let Some(rest) = text.strip_prefix("---\n") {
+        // Find closing frontmatter fence on its own line.
+        let mut offset = 0usize;
+        let mut closing = None;
+        for line in rest.split_inclusive('\n') {
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed == "---" {
+                closing = Some(offset);
+                break;
+            }
+            offset += line.len();
+        }
+        if let Some(end) = closing {
+            let fm_block = &rest[..end];
+            let mut present = std::collections::HashSet::new();
+            for line in fm_block.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && !k.starts_with(' ')
+                    && !k.starts_with('\t')
+                    && !v.trim().is_empty()
+                {
+                    present.insert(k.trim());
+                }
+            }
+            let mut filled = Vec::new();
+            let mut added = String::new();
+            for (k, v) in required {
+                if !present.contains(k) {
+                    filled.push(k);
+                    added.push_str(&format!("{k}: {v}\n"));
+                }
+            }
+            if filled.is_empty() {
+                return (bytes, Vec::new());
+            }
+            let mut out = String::with_capacity(text.len() + added.len());
+            out.push_str("---\n");
+            out.push_str(fm_block);
+            out.push_str(&added);
+            out.push_str(&rest[end..]);
+            return (out.into_bytes(), filled);
+        }
+    }
+
+    let mut out = String::with_capacity(text.len() + 128);
+    out.push_str("---\n");
+    for (k, v) in required {
+        out.push_str(&format!("{k}: {v}\n"));
+    }
+    out.push_str("---\n\n");
+    out.push_str(text);
+    (out.into_bytes(), vec!["id", "source", "as_of", "status"])
 }
 
 /// One effective change (already filtered for no-ops) evaluated against the current repo tree.
@@ -258,5 +382,90 @@ mod tests {
                 require_cross_provider: false,
             })
         );
+    }
+
+    #[test]
+    fn canonical_layout_rejects_stray_root_and_extra_dirs_for_agents() {
+        let a = agent();
+        for ok in [
+            "profile.md",
+            "INDEX.md",
+            "people/mom.md",
+            "projects/career.md",
+            "preferences/coffee.md",
+            "places/austin.md",
+            "accounts/github.md",
+            "timeline/2026-11.md",
+            "threads/import-plan.md",
+            "sources/google-drive/career/resume.pdf",
+        ] {
+            assert!(check_agent_write_paths(&a, &[ok]).is_ok(), "{ok}");
+        }
+        for bad in [
+            "context-sources.md",
+            "career/README.md",
+            "context/coverage.md",
+            "random.md",
+        ] {
+            assert!(check_agent_write_paths(&a, &[bad]).is_err(), "{bad}");
+            // Owner is unrestricted.
+            assert!(
+                check_agent_write_paths(&Who::Owner, &[bad]).is_ok(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn frontmatter_autofills_missing_keys_and_skips_sources() {
+        let (out, filled) = ensure_frontmatter(
+            "projects/conway.md",
+            "agent:grok",
+            "2026-11-28",
+            b"# Conway\nNotes\n".to_vec(),
+        );
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(filled, vec!["id", "source", "as_of", "status"]);
+        assert!(s.starts_with("---\nid: projects/conway.md\nsource: agent:grok\nas_of: 2026-11-28\nstatus: current\n---\n\n# Conway\n"));
+
+        // Partial frontmatter only fills missing keys.
+        let partial = b"---\nid: custom-1\nstatus: historical\n---\nBody\n".to_vec();
+        let (out2, filled2) =
+            ensure_frontmatter("people/mom.md", "agent:instinct", "2026-11-28", partial);
+        let s2 = String::from_utf8(out2).unwrap();
+        assert_eq!(filled2, vec!["source", "as_of"]);
+        assert!(
+            s2.contains("id: custom-1\n")
+                && s2.contains("status: historical\n")
+                && s2.contains("source: agent:instinct\n")
+                && s2.contains("as_of: 2026-11-28\n")
+        );
+
+        // Complete frontmatter is untouched.
+        let (out3, filled3) = ensure_frontmatter(
+            "people/mom.md",
+            "agent:instinct",
+            "2026-11-28",
+            s2.clone().into_bytes(),
+        );
+        assert!(filled3.is_empty());
+        assert_eq!(String::from_utf8(out3).unwrap(), s2);
+
+        // sources/ originals and hubs are never altered.
+        let orig = b"# Original doc\n".to_vec();
+        let (out4, filled4) = ensure_frontmatter(
+            "sources/google-drive/doc.md",
+            "agent:instinct",
+            "2026-11-28",
+            orig.clone(),
+        );
+        assert!(filled4.is_empty() && out4 == orig);
+        let (out5, filled5) = ensure_frontmatter(
+            "projects/README.md",
+            "agent:instinct",
+            "2026-11-28",
+            orig.clone(),
+        );
+        assert!(filled5.is_empty() && out5 == orig);
     }
 }

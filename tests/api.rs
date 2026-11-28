@@ -164,7 +164,13 @@ async fn agent_reads_writes_and_syncs() {
     let sha1 = r.json()["sha"].as_str().unwrap().to_owned();
 
     let r = t.api("GET", "/fs/people/mom.md", &[], "").await;
-    assert_eq!(r.body, "# Mom\n- Birthday May 3\n");
+    assert!(
+        r.body
+            .starts_with("---\nid: people/mom.md\nsource: agent:grok\nas_of: ")
+            && r.body.ends_with("# Mom\n- Birthday May 3\n"),
+        "{}",
+        r.body
+    );
     assert_eq!(r.header("etag"), format!("\"{sha1}\""));
 
     // stale If-Match → 412 with the current content
@@ -178,9 +184,11 @@ async fn agent_reads_writes_and_syncs() {
         .await;
     assert_eq!(r.status, 412);
     assert_eq!(r.json()["error"]["current"]["sha"], sha1.as_str());
-    assert_eq!(
-        r.json()["error"]["current"]["content"],
-        "# Mom\n- Birthday May 3\n"
+    assert!(
+        r.json()["error"]["current"]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("# Mom\n- Birthday May 3\n")
     );
 
     // matching If-Match → 200
@@ -305,11 +313,24 @@ async fn path_rules_and_limits() {
     }
     assert_eq!(t.api("GET", "/fs/.pas/", &[], "").await.status, 422);
     let big = "x".repeat(1024 * 1024 + 1);
-    assert_eq!(t.api("PUT", "/fs/big.md", &[], big).await.status, 413);
+    assert_eq!(
+        t.api("PUT", "/fs/projects/big.md", &[], big).await.status,
+        413
+    );
     let big_bin = vec![0u8; 10 * 1024 * 1024 + 1];
-    assert_eq!(t.api("PUT", "/fs/big.bin", &[], big_bin).await.status, 413);
-    // Any type with an extension is fine now.
-    assert_eq!(t.api("PUT", "/fs/notes.json", &[], "{}").await.status, 201);
+    assert_eq!(
+        t.api("PUT", "/fs/sources/big.bin", &[], big_bin)
+            .await
+            .status,
+        413
+    );
+    // Any type with an extension is fine inside the canonical folders.
+    assert_eq!(
+        t.api("PUT", "/fs/projects/notes.json", &[], "{}")
+            .await
+            .status,
+        201
+    );
     assert_eq!(
         t.api("GET", "/changes?since=deadbeef", &[], "")
             .await
@@ -327,25 +348,48 @@ async fn idempotency_and_rate_limit() {
     let t = setup(3).await;
     let before = t.mem.commit_count(1);
     let r1 = t
-        .api("PUT", "/fs/a.md", &[("idempotency-key", "k1")], "one\n")
+        .api(
+            "PUT",
+            "/fs/projects/a.md",
+            &[("idempotency-key", "k1")],
+            "one\n",
+        )
         .await;
     let r2 = t
-        .api("PUT", "/fs/a.md", &[("idempotency-key", "k1")], "one\n")
+        .api(
+            "PUT",
+            "/fs/projects/a.md",
+            &[("idempotency-key", "k1")],
+            "one\n",
+        )
         .await;
     assert_eq!(r1.status, 201);
     assert_eq!(r2.status, 201, "replay returns the original status");
     assert_eq!(r1.json()["cursor"], r2.json()["cursor"]);
     assert_eq!(t.mem.commit_count(1), before + 1);
     assert_eq!(
-        t.api("PUT", "/fs/b.md", &[("idempotency-key", "k1")], "x\n")
-            .await
-            .status,
+        t.api(
+            "PUT",
+            "/fs/projects/b.md",
+            &[("idempotency-key", "k1")],
+            "x\n"
+        )
+        .await
+        .status,
         422
     );
 
-    assert_eq!(t.api("PUT", "/fs/b.md", &[], "two\n").await.status, 201);
-    assert_eq!(t.api("PUT", "/fs/c.md", &[], "three\n").await.status, 201);
-    let r = t.api("PUT", "/fs/d.md", &[], "four\n").await;
+    assert_eq!(
+        t.api("PUT", "/fs/projects/b.md", &[], "two\n").await.status,
+        201
+    );
+    assert_eq!(
+        t.api("PUT", "/fs/projects/c.md", &[], "three\n")
+            .await
+            .status,
+        201
+    );
+    let r = t.api("PUT", "/fs/projects/d.md", &[], "four\n").await;
     assert_eq!(r.status, 429);
     assert!(!r.header("retry-after").is_empty());
 }
@@ -566,7 +610,7 @@ async fn concurrent_writers_lose_nothing() {
         assert_eq!(
             t.api(
                 "PUT",
-                &format!("/fs/shared/f{f}.md"),
+                &format!("/fs/projects/f{f}.md"),
                 &[],
                 format!("# f{f}\n")
             )
@@ -582,7 +626,7 @@ async fn concurrent_writers_lose_nothing() {
         tasks.push(tokio::spawn(async move {
             let mut retries = 0;
             for i in 0..25 {
-                let path = format!("/fs/shared/f{}.md", (a + i) % 5);
+                let path = format!("/fs/projects/f{}.md", (a + i) % 5);
                 loop {
                     let r = t.api("GET", &path, &[], "").await;
                     assert_eq!(r.status, 200);
@@ -606,7 +650,7 @@ async fn concurrent_writers_lose_nothing() {
     let mut lines = 0;
     for f in 0..5 {
         let body = t
-            .api("GET", &format!("/fs/shared/f{f}.md"), &[], "")
+            .api("GET", &format!("/fs/projects/f{f}.md"), &[], "")
             .await
             .body;
         for a in 0..8 {
@@ -619,7 +663,7 @@ async fn concurrent_writers_lose_nothing() {
                 }
             }
         }
-        lines += body.lines().count() - 1;
+        lines += body.lines().filter(|l| l.starts_with("- agent ")).count();
     }
     let commits = t.mem.commit_count(1) - before;
     println!("lines={lines} commits={commits} retries(412)={total_retries}");
@@ -733,12 +777,12 @@ async fn binaries_are_stored_untouched_and_only_downloaded() {
     // Text files are always plain text, even .html.
     t.api(
         "PUT",
-        "/fs/notes/page.html",
+        "/fs/projects/page.html",
         &[],
         "<script>alert(1)</script>",
     )
     .await;
-    let r = t.api("GET", "/fs/notes/page.html", &[], "").await;
+    let r = t.api("GET", "/fs/projects/page.html", &[], "").await;
     assert_eq!(r.header("content-type"), "text/plain; charset=utf-8");
     assert_eq!(r.header("x-content-type-options"), "nosniff");
 }
@@ -765,7 +809,11 @@ async fn known_keys_are_masked_not_refused() {
         "the response must not echo the key"
     );
     let stored = t.api("GET", "/fs/accounts/github.md", &[], "").await;
-    assert_eq!(stored.body, "# GitHub\ntoken ghp_***\n");
+    assert!(
+        stored.body.ends_with("# GitHub\ntoken ghp_***\n"),
+        "{}",
+        stored.body
+    );
     // The ETag/sha returned is the stored (masked) file's.
     assert_eq!(
         r.json()["sha"].as_str().unwrap(),
@@ -783,10 +831,14 @@ async fn known_keys_are_masked_not_refused() {
     assert_eq!(retry.json()["unchanged"], true);
     assert_eq!(retry.json()["masked"], r.json()["masked"]);
     let pdf = format!("%PDF-1.7\n{token}\n%%EOF");
-    let pdf_write = t.api("PUT", "/fs/sample.pdf", &[], pdf.clone()).await;
+    let pdf_write = t
+        .api("PUT", "/fs/sources/sample.pdf", &[], pdf.clone())
+        .await;
     assert_eq!(pdf_write.json()["binary"], true);
     assert_eq!(
-        t.api("GET", "/fs/sample.pdf?raw=1", &[], "").await.bytes,
+        t.api("GET", "/fs/sources/sample.pdf?raw=1", &[], "")
+            .await
+            .bytes,
         pdf.as_bytes()
     );
 
@@ -798,18 +850,25 @@ async fn known_keys_are_masked_not_refused() {
         let r = t.api("PUT", "/fs/accounts/plain.md", &[], text).await;
         assert!(r.status.is_success(), "{}", r.body);
         assert_eq!(r.json()["masked"], serde_json::json!([]));
-        assert_eq!(
-            t.api("GET", "/fs/accounts/plain.md", &[], "").await.body,
-            text
+        assert!(
+            t.api("GET", "/fs/accounts/plain.md", &[], "")
+                .await
+                .body
+                .ends_with(text)
         );
     }
 
     // Binaries are never inspected or changed, even if they contain a key.
     let mut bin = vec![0u8, 255, 1];
     bin.extend(token.as_bytes());
-    let r = t.api("PUT", "/fs/blob.bin", &[], bin.clone()).await;
+    let r = t.api("PUT", "/fs/sources/blob.bin", &[], bin.clone()).await;
     assert_eq!(r.json()["masked"], serde_json::json!([]));
-    assert_eq!(t.api("GET", "/fs/blob.bin?raw=1", &[], "").await.bytes, bin);
+    assert_eq!(
+        t.api("GET", "/fs/sources/blob.bin?raw=1", &[], "")
+            .await
+            .bytes,
+        bin
+    );
 }
 
 #[tokio::test]
@@ -891,21 +950,23 @@ async fn batch_writes_are_one_atomic_commit() {
 
     // Keys in a batch are masked per file and reported; duplicates are refused.
     let stripe = "sk_live_4eC39HqLyjWDarjtT1zdp7dc";
-    let body = serde_json::json!({ "writes": [{ "path": "a.md", "content": format!("x\nkey {stripe}\n") }] });
+    let body = serde_json::json!({ "writes": [{ "path": "projects/a.md", "content": format!("x\nkey {stripe}\n") }] });
     let r = t.api("POST", "/batch", &[], body.to_string()).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(
         r.json()["written"][0]["masked"],
         serde_json::json!([{ "kind": "stripe-access-token", "line": 2 }])
     );
-    assert_eq!(
-        t.api("GET", "/fs/a.md", &[], "").await.body,
-        "x\nkey sk_live_***\n"
+    assert!(
+        t.api("GET", "/fs/projects/a.md", &[], "")
+            .await
+            .body
+            .ends_with("x\nkey sk_live_***\n")
     );
     let retry = t.api("POST", "/batch", &[], body.to_string()).await;
     assert_eq!(retry.json()["unchanged"], true);
     assert_eq!(retry.json()["written"], r.json()["written"]);
-    let body = serde_json::json!({ "writes": [{ "path": "a.md", "content": "1" }, { "path": "a.md", "content": "2" }] });
+    let body = serde_json::json!({ "writes": [{ "path": "projects/a.md", "content": "1" }, { "path": "projects/a.md", "content": "2" }] });
     assert_eq!(
         t.api("POST", "/batch", &[], body.to_string()).await.status,
         422
@@ -1194,7 +1255,9 @@ async fn owner_only_root_instruction_files() {
     let t = setup(1000).await;
     // Seed a note for move tests.
     assert_eq!(
-        t.api("PUT", "/fs/notes/a.md", &[], "hello\n").await.status,
+        t.api("PUT", "/fs/projects/a.md", &[], "hello\n")
+            .await
+            .status,
         201
     );
 
@@ -1206,10 +1269,10 @@ async fn owner_only_root_instruction_files() {
         ("PUT", "/fs/agents.md", "hijack\n"),
         ("DELETE", "/fs/README.md", ""),
         ("DELETE", "/fs/AGENTS.md", ""),
-        ("POST", "/fs/README.md?mv=notes/stolen.md", ""),
-        ("POST", "/fs/AGENTS.md?mv=notes/stolen.md", ""),
-        ("POST", "/fs/notes/a.md?mv=README.md", ""),
-        ("POST", "/fs/notes/a.md?mv=AGENTS.md", ""),
+        ("POST", "/fs/README.md?mv=projects/stolen.md", ""),
+        ("POST", "/fs/AGENTS.md?mv=projects/stolen.md", ""),
+        ("POST", "/fs/projects/a.md?mv=README.md", ""),
+        ("POST", "/fs/projects/a.md?mv=AGENTS.md", ""),
     ] {
         let r = t.api(method, uri, &[], body).await;
         assert_eq!(r.status, 403, "{method} {uri}: {}", r.body);
@@ -1243,7 +1306,7 @@ async fn owner_only_root_instruction_files() {
     // and leaves no partial write and no pending review.
     let batch = serde_json::json!({
         "writes": [
-            { "path": "notes/should-not-land.md", "content": "nope\n" },
+            { "path": "projects/should-not-land.md", "content": "nope\n" },
             { "path": "AGENTS.md", "content": "new rules\n" }
         ]
     });
@@ -1252,7 +1315,7 @@ async fn owner_only_root_instruction_files() {
         403
     );
     let batch_del = serde_json::json!({
-        "writes": [{ "path": "notes/should-not-land.md", "content": "nope\n" }],
+        "writes": [{ "path": "projects/should-not-land.md", "content": "nope\n" }],
         "deletes": [{ "path": "README.md" }]
     });
     assert_eq!(
@@ -1262,7 +1325,7 @@ async fn owner_only_root_instruction_files() {
         403
     );
     assert_eq!(
-        t.api("GET", "/fs/notes/should-not-land.md", &[], "")
+        t.api("GET", "/fs/projects/should-not-land.md", &[], "")
             .await
             .status,
         404
@@ -1446,11 +1509,11 @@ async fn selective_owner_review_queue_and_lifecycle() {
         409
     );
     // File is now live on main and visible in /changes and /reviews/{id}/status.
-    assert_eq!(
+    assert!(
         t.api("GET", "/fs/preferences/coffee.md", &[], "")
             .await
-            .body,
-        "Oat cortado\n"
+            .body
+            .ends_with("Oat cortado\n")
     );
     let st_after = t.api("GET", &status_url, &[], "").await;
     assert_eq!(st_after.json()["status"], "approved");
@@ -1708,9 +1771,9 @@ async fn selective_owner_undo_preserves_other_work() {
 
     // Seed baseline files written by muse before the cutoff.
     for (p, body) in [
-        ("/fs/notes/shared.md", "original shared\n"),
-        ("/fs/notes/to-restore.md", "keep me\n"),
-        ("/fs/notes/before-grok.md", "v0\n"),
+        ("/fs/projects/shared.md", "original shared\n"),
+        ("/fs/projects/to-restore.md", "keep me\n"),
+        ("/fs/projects/before-grok.md", "v0\n"),
     ] {
         assert_eq!(
             t.req("PUT", p, &[("authorization", &muse_auth)], body)
@@ -1722,7 +1785,7 @@ async fn selective_owner_undo_preserves_other_work() {
 
     // Also add an older commit by grok BEFORE the cutoff time to prove `since` excludes it.
     let old_r = t
-        .api("PUT", "/fs/notes/old-grok.md", &[], "from last month\n")
+        .api("PUT", "/fs/projects/old-grok.md", &[], "from last month\n")
         .await;
     assert_eq!(old_r.status, 201);
     let old_sha = old_r.json()["cursor"].as_str().unwrap().to_owned();
@@ -1737,19 +1800,19 @@ async fn selective_owner_undo_preserves_other_work() {
 
     // 1. grok creates g1.md, edits shared.md, creates conflict.md.
     assert_eq!(
-        t.api("PUT", "/fs/notes/g1.md", &[], "grok new\n")
+        t.api("PUT", "/fs/projects/g1.md", &[], "grok new\n")
             .await
             .status,
         201
     );
     assert_eq!(
-        t.api("PUT", "/fs/notes/shared.md", &[], "grok edit\n")
+        t.api("PUT", "/fs/projects/shared.md", &[], "grok edit\n")
             .await
             .status,
         200
     );
     assert_eq!(
-        t.api("PUT", "/fs/notes/conflict.md", &[], "grok v1\n")
+        t.api("PUT", "/fs/projects/conflict.md", &[], "grok v1\n")
             .await
             .status,
         201
@@ -1759,7 +1822,7 @@ async fn selective_owner_undo_preserves_other_work() {
     assert_eq!(
         t.req(
             "PUT",
-            "/fs/notes/m1.md",
+            "/fs/projects/m1.md",
             &[("authorization", &muse_auth)],
             "muse unrelated\n"
         )
@@ -1770,7 +1833,7 @@ async fn selective_owner_undo_preserves_other_work() {
     assert_eq!(
         t.req(
             "PUT",
-            "/fs/notes/conflict.md",
+            "/fs/projects/conflict.md",
             &[("authorization", &muse_auth)],
             "grok v1\nmuse v2\n"
         )
@@ -1781,7 +1844,7 @@ async fn selective_owner_undo_preserves_other_work() {
     assert_eq!(
         t.req(
             "PUT",
-            "/fs/notes/before-grok.md",
+            "/fs/projects/before-grok.md",
             &[("authorization", &muse_auth)],
             "v1 by muse\n"
         )
@@ -1792,12 +1855,12 @@ async fn selective_owner_undo_preserves_other_work() {
 
     // 3. grok edits before-grok.md AFTER muse, and deletes to-restore.md (approved by owner).
     assert_eq!(
-        t.api("PUT", "/fs/notes/before-grok.md", &[], "v2 by grok\n")
+        t.api("PUT", "/fs/projects/before-grok.md", &[], "v2 by grok\n")
             .await
             .status,
         200
     );
-    let del_r = t.api("DELETE", "/fs/notes/to-restore.md", &[], "").await;
+    let del_r = t.api("DELETE", "/fs/projects/to-restore.md", &[], "").await;
     assert_eq!(del_r.status, 202);
     let del_rev = del_r.json()["review_id"].as_str().unwrap().to_owned();
     let csrf = csrf_from(
@@ -1840,7 +1903,7 @@ async fn selective_owner_undo_preserves_other_work() {
             &repo_ref,
             &h_before_spoof,
             &[Change {
-                path: "notes/spoofed.md".into(),
+                path: "projects/spoofed.md".into(),
                 content: Some(b"external commit\n".to_vec()),
             }],
             &Author {
@@ -1905,25 +1968,27 @@ async fn selective_owner_undo_preserves_other_work() {
         })
         .collect();
     assert_eq!(
-        action_map.get("notes/g1.md").map(String::as_str),
+        action_map.get("projects/g1.md").map(String::as_str),
         Some("delete")
     );
     assert_eq!(
-        action_map.get("notes/shared.md").map(String::as_str),
+        action_map.get("projects/shared.md").map(String::as_str),
         Some("restore")
     );
     assert_eq!(
-        action_map.get("notes/to-restore.md").map(String::as_str),
+        action_map.get("projects/to-restore.md").map(String::as_str),
         Some("recreate")
     );
     assert_eq!(
-        action_map.get("notes/before-grok.md").map(String::as_str),
+        action_map
+            .get("projects/before-grok.md")
+            .map(String::as_str),
         Some("restore")
     );
-    assert!(!action_map.contains_key("notes/conflict.md"));
-    assert!(!action_map.contains_key("notes/m1.md"));
-    assert!(!action_map.contains_key("notes/spoofed.md"));
-    assert!(!action_map.contains_key("notes/old-grok.md"));
+    assert!(!action_map.contains_key("projects/conflict.md"));
+    assert!(!action_map.contains_key("projects/m1.md"));
+    assert!(!action_map.contains_key("projects/spoofed.md"));
+    assert!(!action_map.contains_key("projects/old-grok.md"));
 
     let conflicts: Vec<&str> = pj["conflicts"]
         .as_array()
@@ -1931,7 +1996,7 @@ async fn selective_owner_undo_preserves_other_work() {
         .iter()
         .map(|c| c["path"].as_str().unwrap())
         .collect();
-    assert_eq!(conflicts, vec!["notes/conflict.md"]);
+    assert_eq!(conflicts, vec!["projects/conflict.md"]);
 
     // Stale expected_head fails with 409 and changes nothing.
     let stale_apply = t
@@ -1973,7 +2038,7 @@ async fn selective_owner_undo_preserves_other_work() {
     assert_eq!(
         t.req(
             "GET",
-            "/fs/notes/g1.md",
+            "/fs/projects/g1.md",
             &[("authorization", &muse_auth)],
             ""
         )
@@ -1981,67 +2046,67 @@ async fn selective_owner_undo_preserves_other_work() {
         .status,
         404
     );
-    assert_eq!(
+    assert!(
         t.req(
             "GET",
-            "/fs/notes/shared.md",
+            "/fs/projects/shared.md",
             &[("authorization", &muse_auth)],
             ""
         )
         .await
-        .body,
-        "original shared\n"
+        .body
+        .ends_with("original shared\n")
     );
-    assert_eq!(
+    assert!(
         t.req(
             "GET",
-            "/fs/notes/to-restore.md",
+            "/fs/projects/to-restore.md",
             &[("authorization", &muse_auth)],
             ""
         )
         .await
-        .body,
-        "keep me\n"
+        .body
+        .ends_with("keep me\n")
     );
-    assert_eq!(
+    assert!(
         t.req(
             "GET",
-            "/fs/notes/before-grok.md",
+            "/fs/projects/before-grok.md",
             &[("authorization", &muse_auth)],
             ""
         )
         .await
-        .body,
-        "v1 by muse\n",
+        .body
+        .ends_with("v1 by muse\n"),
         "muse's earlier edit preserved"
     );
-    assert_eq!(
+    assert!(
         t.req(
             "GET",
-            "/fs/notes/conflict.md",
+            "/fs/projects/conflict.md",
             &[("authorization", &muse_auth)],
             ""
         )
         .await
-        .body,
-        "grok v1\nmuse v2\n",
+        .body
+        .ends_with("grok v1\nmuse v2\n"),
         "later edit by muse not overwritten"
     );
-    assert_eq!(
+    assert!(
         t.req(
             "GET",
-            "/fs/notes/m1.md",
+            "/fs/projects/m1.md",
             &[("authorization", &muse_auth)],
             ""
         )
         .await
-        .body,
-        "muse unrelated\n"
+        .body
+        .ends_with("muse unrelated\n")
     );
     assert_eq!(
         t.req(
             "GET",
-            "/fs/notes/spoofed.md",
+            "/fs/projects/spoofed.md",
             &[("authorization", &muse_auth)],
             ""
         )
@@ -2050,16 +2115,16 @@ async fn selective_owner_undo_preserves_other_work() {
         "external commit\n",
         "spoofed git author not undone"
     );
-    assert_eq!(
+    assert!(
         t.req(
             "GET",
-            "/fs/notes/old-grok.md",
+            "/fs/projects/old-grok.md",
             &[("authorization", &muse_auth)],
             ""
         )
         .await
-        .body,
-        "from last month\n",
+        .body
+        .ends_with("from last month\n"),
         "commit older than cutoff not undone"
     );
 }
@@ -2078,7 +2143,7 @@ async fn selective_undo_refuses_truncated_history() {
             .unwrap();
 
     // One commit by grok, followed by 205 other commits so grok's commit falls past MAX_HISTORY (200).
-    let r = t.api("PUT", "/fs/notes/deep.md", &[], "early\n").await;
+    let r = t.api("PUT", "/fs/projects/deep.md", &[], "early\n").await;
     assert_eq!(r.status, 201);
     let repo_ref =
         t.st.store
@@ -2100,7 +2165,7 @@ async fn selective_undo_refuses_truncated_history() {
                 &repo_ref,
                 &h,
                 &[Change {
-                    path: "notes/counter.md".into(),
+                    path: "projects/counter.md".into(),
                     content: Some(format!("{i}\n").into_bytes()),
                 }],
                 &author,
@@ -2284,11 +2349,11 @@ async fn peer_consensus_signaling_quorum_and_timeout() {
     assert_eq!(vote1.status, 200, "{}", vote1.body);
     assert_eq!(vote1.json()["status"], "approved");
     assert_eq!(vote1.json()["decided_by"], "agent:muse");
-    assert_eq!(
+    assert!(
         t.api("GET", "/fs/preferences/coffee.md", &[], "")
             .await
-            .body,
-        "Oat cortado\n"
+            .body
+            .ends_with("Oat cortado\n")
     );
     // Peer's next /changes no longer signals pending_reviews.
     let after_ch = t
@@ -2395,7 +2460,7 @@ async fn peer_consensus_signaling_quorum_and_timeout() {
 
     // Bulk destructive (>5 deletes): needs 2 approvals (at least 1 cross-provider).
     let six_new: Vec<_> = (0..6)
-        .map(|i| serde_json::json!({ "path": format!("notes/bulk{i}.md"), "content": format!("{i}\n") }))
+        .map(|i| serde_json::json!({ "path": format!("projects/bulk{i}.md"), "content": format!("{i}\n") }))
         .collect();
     assert_eq!(
         t.api(
@@ -2409,7 +2474,7 @@ async fn peer_consensus_signaling_quorum_and_timeout() {
         200
     );
     let six_del: Vec<_> = (0..6)
-        .map(|i| serde_json::json!({ "path": format!("notes/bulk{i}.md") }))
+        .map(|i| serde_json::json!({ "path": format!("projects/bulk{i}.md") }))
         .collect();
     let bulk_prop = t
         .api(
@@ -2439,7 +2504,7 @@ async fn peer_consensus_signaling_quorum_and_timeout() {
     assert_eq!(v_b1.json()["status"], "pending");
     assert_eq!(v_b1.json()["approvals"], 1);
     assert_eq!(
-        t.api("GET", "/fs/notes/bulk0.md", &[], "").await.status,
+        t.api("GET", "/fs/projects/bulk0.md", &[], "").await.status,
         200
     );
 
@@ -2458,7 +2523,7 @@ async fn peer_consensus_signaling_quorum_and_timeout() {
     assert_eq!(v_b2.status, 200, "{}", v_b2.body);
     assert_eq!(v_b2.json()["status"], "approved");
     assert_eq!(
-        t.api("GET", "/fs/notes/bulk0.md", &[], "").await.status,
+        t.api("GET", "/fs/projects/bulk0.md", &[], "").await.status,
         404
     );
 
@@ -2535,5 +2600,103 @@ async fn peer_consensus_signaling_quorum_and_timeout() {
             .await
             .json()["status"],
         "rejected"
+    );
+}
+
+#[tokio::test]
+async fn canonical_layout_and_frontmatter_autofill() {
+    let t = setup(1000).await;
+    let admin = t.admin_cookie().await;
+
+    // 1. Agent writes outside the canonical layout are refused with 422 naming allowed folders.
+    for bad in [
+        "/fs/context-sources.md",
+        "/fs/career/README.md",
+        "/fs/context/coverage.md",
+    ] {
+        let r = t.api("PUT", bad, &[], "hi\n").await;
+        assert_eq!(r.status, 422, "{bad}: {}", r.body);
+        assert!(r.body.contains("people/"), "{}", r.body);
+    }
+    let bad_batch = serde_json::json!({
+        "writes": [
+            { "path": "projects/good.md", "content": "ok\n" },
+            { "path": "general/stray.md", "content": "bad\n" }
+        ]
+    });
+    assert_eq!(
+        t.api("POST", "/batch", &[], bad_batch.to_string())
+            .await
+            .status,
+        422
+    );
+    assert_eq!(
+        t.api("GET", "/fs/projects/good.md", &[], "").await.status,
+        404
+    );
+
+    // 2. Owner can still write any valid MemPath, and an agent CAN delete or move FROM a legacy path.
+    let csrf = csrf_from(
+        &t.req("GET", "/agents", &[("cookie", &admin)], "")
+            .await
+            .body,
+    );
+    let legacy = t
+        .req(
+            "POST",
+            "/fs/legacy/old.md",
+            &[
+                ("cookie", &admin),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!("_method=PUT&content=legacy+text%0A&if_match=&csrf={csrf}"),
+        )
+        .await;
+    assert_eq!(legacy.status, 303);
+    // Owner write did NOT auto-inject frontmatter.
+    assert_eq!(
+        t.api("GET", "/fs/legacy/old.md", &[], "").await.body,
+        "legacy text\n"
+    );
+    // Agent can move a legacy file into a canonical folder (single-agent org auto-commits).
+    let mv = t
+        .api("POST", "/fs/legacy/old.md?mv=projects/migrated.md", &[], "")
+        .await;
+    assert_eq!(mv.status, 200, "{}", mv.body);
+    assert_eq!(t.api("GET", "/fs/legacy/old.md", &[], "").await.status, 404);
+    assert_eq!(
+        t.api("GET", "/fs/projects/migrated.md", &[], "")
+            .await
+            .status,
+        200
+    );
+
+    // 3. Agent .md notes outside sources/ get missing frontmatter auto-filled; sources/ stays untouched.
+    let r = t
+        .api("PUT", "/fs/timeline/2026-11.md", &[], "# Nov 2026\n")
+        .await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    assert_eq!(
+        r.json()["frontmatter_filled"],
+        serde_json::json!(["id", "source", "as_of", "status"])
+    );
+    let body = t.api("GET", "/fs/timeline/2026-11.md", &[], "").await.body;
+    assert!(
+        body.contains("id: timeline/2026-11.md\n")
+            && body.contains("source: agent:grok\n")
+            && body.contains("status: current\n")
+            && body.ends_with("# Nov 2026\n"),
+        "{body}"
+    );
+
+    // Sources originals stay byte-exact.
+    let orig = t
+        .api("PUT", "/fs/sources/drive/doc.md", &[], "# Raw original\n")
+        .await;
+    assert_eq!(orig.status, 201);
+    assert_eq!(orig.json()["frontmatter_filled"], serde_json::json!([]));
+    assert_eq!(
+        t.api("GET", "/fs/sources/drive/doc.md", &[], "").await.body,
+        "# Raw original\n"
     );
 }
