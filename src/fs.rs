@@ -292,8 +292,15 @@ pub fn prepare_content(bytes: Vec<u8>) -> ApiResult<(Vec<u8>, Vec<crate::secrets
     }
 }
 
-/// One write: checks permissions, limits, idempotency, and `If-Match`, then commits with
-/// compare-and-swap on `main`, retrying when an unrelated write landed first.
+fn today_utc() -> String {
+    crate::views::fmt_time(crate::now())
+        .get(..10)
+        .unwrap_or("1970-01-01")
+        .to_owned()
+}
+
+/// One write: checks permissions, canonical layout, limits, frontmatter, idempotency, and `If-Match`,
+/// then commits with compare-and-swap on `main` (or stages for peer review when high-impact).
 pub async fn write(
     st: &Shared,
     p: &Principal,
@@ -305,26 +312,41 @@ pub async fn write(
 ) -> ApiResult<(StatusCode, Value)> {
     let proposer_reason = sanitize_reason(proposer_reason);
     let repo = p.repo()?;
-    let check_paths: Vec<&str> = match &op {
-        WriteOp::Move(to) => vec![path.as_str(), to.as_str()],
-        _ => vec![path.as_str()],
+    let path_check = match &op {
+        WriteOp::Put(_) => crate::policy::check_agent_write_paths(&p.who, &[path.as_str()]),
+        WriteOp::Delete => crate::policy::check_agent_paths(&p.who, &[path.as_str()]),
+        WriteOp::Move(to) => crate::policy::check_agent_paths(&p.who, &[path.as_str()])
+            .and_then(|_| crate::policy::check_agent_write_paths(&p.who, &[to.as_str()])),
     };
-    if let Err(e) = crate::policy::check_agent_paths(&p.who, &check_paths) {
+    if let Err(e) = path_check {
+        let status = e.status().as_u16();
         st.store
             .audit(
                 &p.org.id,
                 &p.actor(),
                 op.verb(),
                 Some(path.as_str()),
-                403,
+                status,
                 None,
             )
             .await;
         return Err(e);
     }
-    let (op, masked) = match op {
+    let (op, masked, frontmatter_filled) = match op {
         WriteOp::Put(content) => match prepare_content(content) {
-            Ok((content, masked)) => (WriteOp::Put(content), masked),
+            Ok((content, masked)) => {
+                let (content, fm_filled) = if matches!(p.who, Who::Agent { .. }) {
+                    crate::policy::ensure_frontmatter(
+                        path.as_str(),
+                        &p.actor(),
+                        &today_utc(),
+                        content,
+                    )
+                } else {
+                    (content, Vec::new())
+                };
+                (WriteOp::Put(content), masked, fm_filled)
+            }
             Err(e) => {
                 let status = e.status().as_u16();
                 st.store
@@ -340,7 +362,7 @@ pub async fn write(
                 return Err(e);
             }
         },
-        other => (other, Vec::new()),
+        other => (other, Vec::new(), Vec::new()),
     };
     if let WriteOp::Move(to) = &op
         && to == path
@@ -526,6 +548,7 @@ pub async fn write(
                         m.insert("sha".into(), json!(git_blob_sha(content)));
                         m.insert("binary".into(), json!(as_text(content).is_none()));
                         m.insert("masked".into(), json!(masked));
+                        m.insert("frontmatter_filled".into(), json!(frontmatter_filled));
                         (
                             vec![crate::review::StageItem {
                                 path: path.to_string(),
@@ -646,6 +669,7 @@ pub async fn write(
                             "sha": git_blob_sha(content),
                             "binary": as_text(content).is_none(),
                             "masked": masked,
+                            "frontmatter_filled": frontmatter_filled,
                             "cursor": sha,
                         }),
                     ),
@@ -871,7 +895,7 @@ pub async fn edit(State(st): State<Shared>, p: Principal, uri: Uri) -> ApiResult
     };
     let repo = p.repo()?;
     let path = file_path(&uri, "/edit/")?;
-    crate::policy::check_agent_paths(&p.who, &[path.as_str()])?;
+    crate::policy::check_agent_write_paths(&p.who, &[path.as_str()])?;
     let head = st.backend.head(&repo, false).await?;
     let current = st.backend.read_file(&repo, &head, path.as_str()).await?;
     if current.as_ref().is_some_and(|c| c.text().is_none()) {
@@ -948,6 +972,8 @@ pub async fn batch(
     }
 
     // Validate everything before touching the repo.
+    let today = today_utc();
+    let actor = p.actor();
     let mut writes = Vec::new();
     let mut total = 0usize;
     let mut binaries = 0usize;
@@ -970,6 +996,11 @@ pub async fn batch(
             ApiError::TooLarge(m) => ApiError::TooLarge(format!("{path}: {m}")),
             other => other,
         })?;
+        let (bytes, fm_filled) = if matches!(p.who, Who::Agent { .. }) {
+            crate::policy::ensure_frontmatter(path.as_str(), &actor, &today, bytes)
+        } else {
+            (bytes, Vec::new())
+        };
         if as_text(&bytes).is_none() {
             binaries += 1;
         }
@@ -979,6 +1010,7 @@ pub async fn batch(
             bytes,
             w.if_match.map(|m| m.trim_matches('"').to_owned()),
             masked,
+            fm_filled,
         ));
     }
     if binaries > BATCH_MAX_BINARIES {
@@ -1011,15 +1043,18 @@ pub async fn batch(
             )));
         }
     }
-    let all_paths: Vec<&str> = seen.iter().copied().collect();
-    if let Err(e) = crate::policy::check_agent_paths(&p.who, &all_paths) {
+    let write_paths: Vec<&str> = writes.iter().map(|w| w.0.as_str()).collect();
+    let delete_paths: Vec<&str> = deletes.iter().map(|d| d.0.as_str()).collect();
+    if let Err(e) = crate::policy::check_agent_paths(&p.who, &delete_paths)
+        .and_then(|_| crate::policy::check_agent_write_paths(&p.who, &write_paths))
+    {
         st.store
             .audit(
                 &p.org.id,
                 &p.actor(),
                 "batch",
-                Some("root instruction file"),
-                403,
+                Some("policy violation"),
+                e.status().as_u16(),
                 None,
             )
             .await;
@@ -1029,7 +1064,7 @@ pub async fn batch(
     let idem_key = header_str(&headers, "idempotency-key");
     let mut sig_parts: Vec<String> = writes
         .iter()
-        .map(|(path, bytes, _, _)| format!("W:{path}:{}", git_blob_sha(bytes)))
+        .map(|(path, bytes, _, _, _)| format!("W:{path}:{}", git_blob_sha(bytes)))
         .chain(deletes.iter().map(|(path, _)| format!("D:{path}")))
         .collect();
     sig_parts.sort_unstable();
@@ -1083,12 +1118,13 @@ pub async fn batch(
 
     let written = writes
         .iter()
-        .map(|(path, bytes, _, masked)| {
+        .map(|(path, bytes, _, masked, fm_filled)| {
             json!({
                 "path": path.as_str(),
                 "sha": git_blob_sha(bytes),
                 "binary": as_text(bytes).is_none(),
                 "masked": masked,
+                "frontmatter_filled": fm_filled,
             })
         })
         .collect::<Vec<_>>();
@@ -1103,7 +1139,7 @@ pub async fn batch(
             .map(|e| (e.path, (e.sha, e.size)))
             .collect();
         let mut conflicts = Vec::new();
-        for (path, _, want, _) in &writes {
+        for (path, _, want, _, _) in &writes {
             let cur = tree.get(path.as_str()).map(|(s, _)| s);
             if want.as_ref().is_some_and(|w| cur != Some(w)) {
                 conflicts.push(json!({ "path": path.as_str(), "sha": cur }));
@@ -1139,7 +1175,7 @@ pub async fn batch(
         let current_total: u64 = tree.values().map(|(_, s)| *s).sum();
         let replaced: u64 = writes
             .iter()
-            .filter_map(|(p, _, _, _)| tree.get(p.as_str()).map(|(_, s)| *s))
+            .filter_map(|(p, _, _, _, _)| tree.get(p.as_str()).map(|(_, s)| *s))
             .sum();
         if current_total - replaced + total as u64 > MAX_REPO_BYTES {
             return Err(ApiError::TooLarge(format!(
@@ -1150,13 +1186,13 @@ pub async fn batch(
 
         let eff_writes: Vec<_> = writes
             .iter()
-            .filter(|(path, bytes, _, _)| {
+            .filter(|(path, bytes, _, _, _)| {
                 tree.get(path.as_str()).map(|(s, _)| s) != Some(&git_blob_sha(bytes))
             })
             .collect();
         let mut changes: Vec<Change> = eff_writes
             .iter()
-            .map(|(path, bytes, _, _)| Change {
+            .map(|(path, bytes, _, _, _)| Change {
                 path: path.to_string(),
                 content: Some(bytes.clone()),
             })
@@ -1174,7 +1210,7 @@ pub async fn batch(
 
         let mut proposed: Vec<crate::policy::ProposedChange<'_>> = eff_writes
             .iter()
-            .map(|(path, _, _, _)| crate::policy::ProposedChange {
+            .map(|(path, _, _, _, _)| crate::policy::ProposedChange {
                 path: path.as_str(),
                 is_delete: false,
                 is_move: false,
@@ -1207,7 +1243,7 @@ pub async fn batch(
             {
                 let mut stage_items: Vec<crate::review::StageItem> = eff_writes
                     .iter()
-                    .map(|(path, bytes, _, masked)| {
+                    .map(|(path, bytes, _, masked, _)| {
                         let base_sha = tree.get(path.as_str()).map(|(s, _)| s.clone());
                         crate::review::StageItem {
                             path: path.to_string(),

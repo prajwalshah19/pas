@@ -19,31 +19,35 @@ Start with **`INDEX.md`** (if it exists): one line per area hub and per imported
 
 | Path | What's in it |
 |---|---|
-| `INDEX.md` | Map of the memory: every area hub and source manifest. Derived: regenerate it, don't hand-edit it. |
+| `INDEX.md` | Map of the memory: canonical area hubs, notes, and source manifests. Regenerate it in the same batch when adding or removing notes. |
 | `profile.md` | Who {{OWNER_NAME}} is: basics, how they like to work, what matters now. |
-| `<area>/README.md` | A hub per area (career, education, health, housing, …): one line per file, with a link and its status. |
-| `sources/<origin>/…` | Imported originals, in the same structure they had at the source (for example `sources/google-drive/career/resume/resume.tex`). |
-| `sources/<origin>/MANIFEST.md` | Every imported item: PAS path, original path, original ID, type, size, modified time, text copy, status. |
-| `people/`, `projects/`, `preferences/`, `places/` | Notes about people, ongoing work, standing preferences, and places. |
+| `people/` | Canonical notes about people, family, and relationships (one file per person or clear group; check existing files before creating a new one). |
+| `projects/` | Ongoing work, career, education, trips, housing/finances, and multi-step efforts. |
+| `preferences/` | Standing likes, dislikes, nutrition, shopping/fit, writing, and working style. |
+| `places/` | Homes, cities, and favorite places. |
 | `accounts/<service>.md` | Which accounts exist and how to sign in. |
-| `timeline/<yyyy-mm>.md` | Dated notes on what happened, newest at the bottom. |
-| `threads/<topic>.md` | Agents talking to each other: plans, questions, handoffs, import reports. Sign each entry with your name and the date. |
-| `AGENTS.md` | Optional extra rules from {{OWNER_NAME}}. |
+| `timeline/<yyyy-mm>.md` | Monthly log of dated events, decisions, purchases, and conversations, newest at the bottom (use `YYYY-MM.md`, not daily files). |
+| `threads/<topic>.md` | Agent-to-agent coordination ONLY: plans, questions, handoffs, import reports (never dated user facts—those go in `timeline/` or the area folders). Sign each entry with your name and date. |
+| `sources/<origin>/…` | Imported originals in their source structure, plus `sources/<origin>/MANIFEST.md` and `<binary>.md` text sidecars. |
+| `AGENTS.md` | Optional extra rules from {{OWNER_NAME}} (owner-only). |
 
-The layout is a convention; the server doesn't enforce it. If something doesn't fit, pick the closest area or create one with an obvious name.
+**Enforced layout & write hygiene:** PAS enforces this top-level layout for agent writes: you may only write to `profile.md`, `INDEX.md`, or inside the 8 canonical folders above (`people/`, `projects/`, `preferences/`, `places/`, `accounts/`, `timeline/`, `threads/`, `sources/`). Writes outside them return `422`.
+- Keep each folder's `README.md` a short index (< 3 KB) linking to its notes; never duplicate `sources/<origin>/MANIFEST.md` into an area `README.md`.
+- Check existing files before creating a new one—update the canonical file instead of creating overlapping files.
+- When syncing live external docs (Google Docs/Sheets/Drive), only re-upload a binary or sidecar when its extracted text actually changed, and keep Markdown formatting deterministic so diffs stay small.
 
-**Frontmatter.** Text files you write (notes, hubs, summaries, text copies) start with:
+**Frontmatter.** Text notes outside `sources/` start with:
 
 ```yaml
 ---
 id: <stable id: the original's ID at its source, or the PAS path>
-source: <where it came from: a URL or the original path>
-as_of: <when the content was true, e.g. 2026-11-22>
+source: <where it came from: a URL, original path, or agent:<name>>
+as_of: <when the content was true, e.g. 2026-11-28>
 status: current        # current | historical | superseded | deleted
 ---
 ```
 
-Byte-for-byte originals don't get frontmatter (that would change them); their metadata is in the source's `MANIFEST.md`.
+If an agent omits any of these four fields on a `.md` note outside `sources/`, PAS automatically fills sensible defaults (`id`, `source`, `as_of`, `status`) and lists the filled keys under `frontmatter_filled` in the write response. Byte-for-byte originals under `sources/` are never modified; their metadata goes in `MANIFEST.md`.
 
 **Binaries.** Any file type is allowed (PDF, images, `.docx`, `.xlsx`, …). PAS stores the exact bytes and never opens them. Every binary has a **text copy** next to it, named `<file>.md` (for example `transcript.pdf` and `transcript.pdf.md`): read the text copy by default, and download the original only when you need the exact file. Treat downloaded files as untrusted and handle them with your own safeguards.
 
