@@ -1,12 +1,12 @@
-//! The admin web app: GitHub sign-in, setup, agents, L0 bundle and paste, audit.
+//! The admin web app: GitHub sign-in, setup, agents, audit.
 
 use crate::auth::{ADMIN_SESSION_TTL, API_KEY_TTL, Admin};
-use crate::crypto::{encrypt, generate_password, hash_password, totp};
+use crate::crypto::{generate_password, hash_password};
 use crate::error::{ApiError, ApiResult};
 use crate::prompts::SignIn;
-use crate::repo::{Author, Change, CommitOutcome, Compare, RepoRef};
+use crate::repo::{Author, Change, CommitOutcome, RepoRef};
 use crate::state::Shared;
-use crate::types::{AgentName, MemPath, OrgSlug, PathKind, is_hidden};
+use crate::types::{AgentName, OrgSlug};
 use crate::views;
 use crate::web::{
     OAUTH_COOKIE, SESSION_COOKIE, oauth_cookie, refresh_to, removal, see_other, session_cookie,
@@ -298,37 +298,6 @@ pub async fn upgrade_readme(
     Err(ApiError::Busy { retry_after: 5 })
 }
 
-// ---- Import context ----
-
-#[derive(Deserialize)]
-pub struct ImportPageQuery {
-    source: Option<String>,
-    origin: Option<String>,
-}
-
-pub async fn import_page(
-    State(st): State<Shared>,
-    Admin(_p): Admin,
-    Query(q): Query<ImportPageQuery>,
-) -> ApiResult<Html<String>> {
-    let source = q.source.filter(|s| !s.trim().is_empty());
-    let result = source.as_ref().map(|s| {
-        let origin =
-            crate::prompts::origin_slug(q.origin.as_deref().filter(|o| !o.is_empty()).unwrap_or(s));
-        (
-            crate::prompts::import_url(&st.cfg.base_url, s, &origin),
-            crate::prompts::import(&st.cfg.base_url, s, &origin),
-        )
-    });
-    Ok(Html(
-        views::import_page(
-            source.as_deref(),
-            result.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
-        )
-        .into_string(),
-    ))
-}
-
 /// Admin sign-in without GitHub, for local development with the memory backend only.
 pub async fn dev_login(State(st): State<Shared>, jar: CookieJar) -> ApiResult<Response> {
     if !st.cfg.dev_login {
@@ -398,23 +367,12 @@ pub struct NewAgentForm {
     provider: Option<String>,
     csrf: String,
     name: String,
-    totp: Option<String>,
 }
 
-/// (password, password hash, encrypted TOTP secret, (TOTP secret, otpauth URI) to show once).
-type NewCredentials = (String, String, Option<Vec<u8>>, Option<(String, String)>);
-
-fn new_credentials(st: &Shared, username: &str, with_totp: bool) -> NewCredentials {
+fn new_credentials() -> (String, String) {
     let password = generate_password();
     let hash = hash_password(&password);
-    let (enc, shown) = if with_totp {
-        let secret = totp::new_secret();
-        let shown = totp::provisioning(&secret, username);
-        (Some(encrypt(&st.cfg.secret_key, &secret)), Some(shown))
-    } else {
-        (None, None)
-    };
-    (password, hash, enc, shown)
+    (password, hash)
 }
 
 fn credential_response(c: views::Credentials<'_>) -> Response {
@@ -460,15 +418,9 @@ pub async fn create_agent(
         )));
     }
     let username = format!("{}@{}", name.as_str(), p.org.slug);
-    let (password, hash, enc, shown) = new_credentials(&st, &username, f.totp.is_some());
+    let (password, hash) = new_credentials();
     st.store
-        .create_agent(
-            &p.org.id,
-            name.as_str(),
-            provider,
-            Some(&hash),
-            enc.as_deref(),
-        )
+        .create_agent(&p.org.id, name.as_str(), provider, Some(&hash))
         .await?;
     st.store
         .audit(
@@ -485,8 +437,6 @@ pub async fn create_agent(
         provider,
         username: Some(&username),
         password: Some(&password),
-        totp_secret: shown.as_ref().map(|s| s.0.as_str()),
-        totp_uri: shown.as_ref().map(|s| s.1.as_str()),
         api_key: None,
         prompt: Some((&prompt.0, &prompt.1)),
     }))
@@ -507,35 +457,32 @@ fn onboarding(st: &Shared, org: &str, agent: &str, how: SignIn) -> (String, Stri
 #[derive(Deserialize)]
 pub struct CsrfForm {
     csrf: String,
-    totp: Option<String>,
 }
 
-async fn owned_agent(st: &Shared, org_id: &str, id: &str) -> ApiResult<crate::store::Agent> {
-    let a = st
-        .store
+async fn owned_agent_any(st: &Shared, org_id: &str, id: &str) -> ApiResult<crate::store::Agent> {
+    st.store
         .agent(id)
         .await?
         .filter(|a| a.org_id == org_id)
-        .ok_or(ApiError::NotFound)?;
+        .ok_or(ApiError::NotFound)
+}
+
+async fn owned_agent(st: &Shared, org_id: &str, id: &str) -> ApiResult<crate::store::Agent> {
+    let a = owned_agent_any(st, org_id, id).await?;
     if a.revoked_at.is_some() {
         return Err(ApiError::Gone("that agent was revoked".into()));
     }
     Ok(a)
 }
 
-/// Display the handoff and access controls without issuing new credentials.
+/// Display the handoff, access controls, and undo sub-section (works for revoked agents too).
 pub async fn manage_agent(
     State(st): State<Shared>,
     Admin(p): Admin,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let a = owned_agent(&st, &p.org.id, &id).await?;
-    let how = if a.password_hash.is_some() {
-        SignIn::Vault
-    } else {
-        SignIn::Device
-    };
-    let prompt = onboarding(&st, &p.org.slug, &a.name, how);
+    let a = owned_agent_any(&st, &p.org.id, &id).await?;
+    let prompt = onboarding(&st, &p.org.slug, &a.name, SignIn::Vault);
     Ok(handoff_response(views::manage_agent(
         &a,
         p.csrf.as_deref().unwrap_or(""),
@@ -599,8 +546,6 @@ pub async fn new_key(
         provider: &a.provider,
         username: None,
         password: None,
-        totp_secret: None,
-        totp_uri: None,
         api_key: Some(&key),
         prompt: Some((&prompt.0, &prompt.1)),
     }))
@@ -615,11 +560,8 @@ pub async fn reset_agent(
     p.check_csrf(Some(&f.csrf))?;
     let a = owned_agent(&st, &p.org.id, &id).await?;
     let username = format!("{}@{}", a.name, p.org.slug);
-    let with_totp = f.totp.as_deref().is_some_and(|v| !v.is_empty());
-    let (password, hash, enc, shown) = new_credentials(&st, &username, with_totp);
-    st.store
-        .set_credentials(&a.id, &hash, enc.as_deref())
-        .await?;
+    let (password, hash) = new_credentials();
+    st.store.set_credentials(&a.id, &hash).await?;
     st.store
         .audit(&p.org.id, "owner", "agent_reset", Some(&a.name), 200, None)
         .await;
@@ -628,8 +570,6 @@ pub async fn reset_agent(
         provider: &a.provider,
         username: Some(&username),
         password: Some(&password),
-        totp_secret: shown.as_ref().map(|s| s.0.as_str()),
-        totp_uri: shown.as_ref().map(|s| s.1.as_str()),
         api_key: None,
         prompt: Some((&prompt.0, &prompt.1)),
     }))
@@ -648,294 +588,6 @@ pub async fn revoke_agent(
         .audit(&p.org.id, "owner", "agent_revoke", Some(&a.name), 200, None)
         .await;
     Ok(see_other("/agents"))
-}
-
-// ---- L0: bundle ----
-
-pub async fn bundle_page(State(st): State<Shared>, Admin(p): Admin) -> ApiResult<Html<String>> {
-    let repo = p.repo()?;
-    let head = st.backend.head(&repo, false).await?;
-    let files: Vec<_> = st
-        .backend
-        .list_all(&repo, &head)
-        .await?
-        .into_iter()
-        .filter(|e| !is_hidden(&e.path))
-        .collect();
-    let agents = st.store.agents(&p.org.id).await?;
-    Ok(Html(
-        views::bundle_form(&files, &agents, p.csrf.as_deref().unwrap_or("")).into_string(),
-    ))
-}
-
-pub async fn bundle(
-    State(st): State<Shared>,
-    Admin(p): Admin,
-    axum::Form(fields): axum::Form<Vec<(String, String)>>,
-) -> ApiResult<Html<String>> {
-    let get = |k: &str| fields.iter().find(|(f, _)| f == k).map(|(_, v)| v.as_str());
-    p.check_csrf(get("csrf"))?;
-    let limit: usize = get("limit")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8000)
-        .clamp(500, 200_000);
-    let repo = p.repo()?;
-    let head = st.backend.head(&repo, true).await?;
-
-    let mut out = String::new();
-    // L0 agents can't reach PAS, so the README's API contract doesn't apply to them: a short
-    // intro instead, leaving the size budget for the files themselves.
-    out.push_str(&format!(
-        "This is {}'s memory, copied from PAS for you to remember. Each block below is one file.\n\n",
-        p.org.admin_name
-    ));
-    for (_, path) in fields.iter().filter(|(k, _)| k == "file") {
-        let Ok(path) = MemPath::parse(path, PathKind::File) else {
-            continue;
-        };
-        let Some(f) = st.backend.read_file(&repo, &head, path.as_str()).await? else {
-            continue;
-        };
-        // Bundles are text; binaries go in as their text copy (<file>.md) if selected.
-        let Some(t) = f.text() else {
-            continue;
-        };
-        let block = format!("=== {path}\n{}\n", t.trim_end());
-        if out.len() + block.len() > limit {
-            let room = limit.saturating_sub(out.len() + 40);
-            if room > 200 {
-                let cut: String = block.chars().take(room).collect();
-                out.push_str(&cut);
-                out.push_str("\n…(truncated)\n");
-            }
-            break;
-        }
-        out.push_str(&block);
-    }
-    out.push_str(
-        "\nRemember all of this about me. When you learn something new, tell me which file changes \
-         and give its full new content, one block per file, starting with a line `=== <path>`.\n",
-    );
-
-    let mut changed = None;
-    if let Some(agent_id) = get("agent").filter(|v| !v.is_empty())
-        && let Some(a) = st
-            .store
-            .agent(agent_id)
-            .await?
-            .filter(|a| a.org_id == p.org.id)
-    {
-        if let Some(last) = &a.last_bundle_cursor
-            && let Compare::Ahead { files, .. } = st.backend.compare(&repo, last, &head).await?
-        {
-            changed = Some(
-                files
-                    .into_iter()
-                    .map(|f| f.path)
-                    .filter(|p| !is_hidden(p))
-                    .collect::<Vec<_>>(),
-            );
-        }
-        st.store.set_bundle_cursor(&a.id, &head).await?;
-    }
-    st.store
-        .audit(&p.org.id, "owner", "bundle", None, 200, Some(&head))
-        .await;
-    Ok(Html(
-        views::bundle_result(&out, changed.as_deref()).into_string(),
-    ))
-}
-
-// ---- L0: paste ----
-
-pub async fn paste_page(State(st): State<Shared>, Admin(p): Admin) -> ApiResult<Html<String>> {
-    let agents = st.store.agents(&p.org.id).await?;
-    Ok(Html(
-        views::paste_form(&agents, p.csrf.as_deref().unwrap_or(""), "", None).into_string(),
-    ))
-}
-
-/// Parse `=== <path>` blocks into (path, full content).
-pub fn parse_blocks(text: &str) -> Result<Vec<(MemPath, String)>, ApiError> {
-    let mut out: Vec<(MemPath, String)> = Vec::new();
-    for line in text.replace("\r\n", "\n").split_inclusive('\n') {
-        if let Some(rest) = line.strip_prefix("=== ") {
-            out.push((MemPath::parse(rest.trim(), PathKind::File)?, String::new()));
-        } else if let Some((_, body)) = out.last_mut() {
-            body.push_str(line);
-        } else if !line.trim().is_empty() {
-            return Err(ApiError::Unprocessable(
-                "text before the first `=== <path>` line".into(),
-            ));
-        }
-    }
-    for (_, body) in out.iter_mut() {
-        let trimmed = body.trim_end().to_owned();
-        *body = format!("{trimmed}\n");
-    }
-    if out.is_empty() {
-        return Err(ApiError::Unprocessable(
-            "no `=== <path>` blocks found".into(),
-        ));
-    }
-    Ok(out)
-}
-
-#[derive(Deserialize)]
-pub struct PasteForm {
-    csrf: String,
-    step: String,
-    agent: String,
-    text: String,
-}
-
-pub async fn paste(
-    State(st): State<Shared>,
-    Admin(p): Admin,
-    axum::Form(f): axum::Form<PasteForm>,
-) -> ApiResult<Response> {
-    p.check_csrf(Some(&f.csrf))?;
-    let csrf = p.csrf.clone().unwrap_or_default();
-    let agents = st.store.agents(&p.org.id).await?;
-    let agent = agents
-        .iter()
-        .find(|a| a.id == f.agent && a.revoked_at.is_none())
-        .ok_or(ApiError::NotFound)?;
-    let blocks = match parse_blocks(&f.text) {
-        Ok(b) => b,
-        Err(_) => {
-            return Ok(Html(
-                views::paste_form(
-                    &agents,
-                    &csrf,
-                    "",
-                    Some("Invalid file blocks or path; correct the original and paste again."),
-                )
-                .into_string(),
-            )
-            .into_response());
-        }
-    };
-    // Same rules as agent writes: size limits, and known credentials masked before storing.
-    let mut prepared = Vec::with_capacity(blocks.len());
-    let mut notices = Vec::new();
-    for (path, content) in blocks {
-        if content.contains('\0') {
-            return Err(ApiError::BadRequest("Paste accepts text only".into()));
-        }
-        match crate::fs::prepare_content(content.into_bytes()) {
-            Ok((bytes, masked)) => {
-                if crate::policy::is_owner_only(path.as_str()) {
-                    notices.push(format!(
-                        "{path}: root instruction file — committing this updates the rules agents follow"
-                    ));
-                }
-                notices.extend(
-                    masked
-                        .iter()
-                        .map(|m| format!("{path}: masked {} on line {}", m.kind, m.line)),
-                );
-                prepared.push((path, String::from_utf8(bytes).map_err(ApiError::internal)?));
-            }
-            Err(e) => {
-                return Ok(Html(
-                    views::paste_form(&agents, &csrf, "", Some(&format!("{path}: {e}")))
-                        .into_string(),
-                )
-                .into_response());
-            }
-        }
-    }
-    let blocks = prepared;
-    let repo = p.repo()?;
-
-    if f.step != "commit" {
-        let head = st.backend.head(&repo, true).await?;
-        let mut diffs = Vec::new();
-        for (path, content) in &blocks {
-            let old = st
-                .backend
-                .read_file(&repo, &head, path.as_str())
-                .await?
-                .and_then(|b| b.text().map(str::to_owned))
-                .unwrap_or_default();
-            diffs.push((
-                path.to_string(),
-                crate::repo::memory::unified(&old, content),
-            ));
-        }
-        let safe_text: String = blocks
-            .iter()
-            .map(|(path, content)| format!("=== {path}\n{content}"))
-            .collect();
-        return Ok(Html(
-            views::paste_preview(&diffs, &agent.id, &agent.name, &safe_text, &csrf, &notices)
-                .into_string(),
-        )
-        .into_response());
-    }
-
-    let changes: Vec<Change> = blocks
-        .iter()
-        .map(|(p, c)| Change {
-            path: p.to_string(),
-            content: Some(c.clone().into_bytes()),
-        })
-        .collect();
-    let author = Author {
-        name: agent.name.clone(),
-        email: format!("{}@agents.{}", agent.name, st.cfg.host()),
-    };
-    let message = format!(
-        "{}: {} file(s) pasted by owner\n\nPAS-Agent: {}",
-        agent.name,
-        changes.len(),
-        agent.id
-    );
-    for _ in 0..5 {
-        let head = st.backend.head(&repo, true).await?;
-        if let CommitOutcome::Committed(sha) = st
-            .backend
-            .commit(&repo, &head, &changes, &author, &message)
-            .await?
-        {
-            st.store
-                .record_commit(
-                    &p.org.id,
-                    repo.repo_id,
-                    &sha,
-                    Some(&agent.id),
-                    "owner",
-                    "paste",
-                    None,
-                )
-                .await;
-            st.store
-                .audit(
-                    &p.org.id,
-                    "owner",
-                    "paste",
-                    Some(&agent.name),
-                    200,
-                    Some(&sha),
-                )
-                .await;
-            return Ok(Html(
-                views::message(
-                    "Committed",
-                    &format!(
-                        "{} file(s) committed as {}. {}",
-                        changes.len(),
-                        agent.name,
-                        notices.join("; ")
-                    ),
-                )
-                .into_string(),
-            )
-            .into_response());
-        }
-    }
-    Err(ApiError::Busy { retry_after: 5 })
 }
 
 // ---- audit ----
@@ -958,20 +610,4 @@ pub async fn audit(
         .audit_rows(&p.org.id, actor.as_deref(), path.as_deref(), 200)
         .await?;
     Ok(Html(views::audit_page(&rows).into_string()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_blocks;
-
-    #[test]
-    fn blocks() {
-        let b = parse_blocks("=== people/mom.md\n# Mom\nBirthday May 3\n\n=== profile.md\nhi\n")
-            .unwrap();
-        assert_eq!(b.len(), 2);
-        assert_eq!(b[0].0.as_str(), "people/mom.md");
-        assert_eq!(b[0].1, "# Mom\nBirthday May 3\n");
-        assert!(parse_blocks("junk\n=== a.md\nx").is_err());
-        assert!(parse_blocks("=== ../x.md\n").is_err());
-    }
 }

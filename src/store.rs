@@ -73,18 +73,6 @@ pub struct ApiKey {
 }
 
 #[derive(Debug, Clone, FromRow)]
-pub struct DeviceCode {
-    pub device_code_hash: Vec<u8>,
-    pub user_code: String,
-    pub org_id: String,
-    pub agent_name: String,
-    pub status: String,
-    pub agent_id: Option<String>,
-    pub expires_at: i64,
-    pub last_poll: Option<i64>,
-}
-
-#[derive(Debug, Clone, FromRow)]
 pub struct AuditRow {
     pub id: i64,
     pub org_id: String,
@@ -294,16 +282,14 @@ impl Store {
         name: &str,
         provider: &str,
         password_hash: Option<&str>,
-        totp: Option<&[u8]>,
     ) -> sqlx::Result<Agent> {
         let id = new_id("agt");
-        sqlx::query("insert into agents (id, org_id, name, provider, password_hash, totp_secret, created_at) values (?,?,?,?,?,?,?)")
+        sqlx::query("insert into agents (id, org_id, name, provider, password_hash, totp_secret, created_at) values (?,?,?,?,?,null,?)")
             .bind(&id)
             .bind(org_id)
             .bind(name)
             .bind(provider)
             .bind(password_hash)
-            .bind(totp)
             .bind(now())
             .execute(&self.pool)
             .await?;
@@ -343,16 +329,10 @@ impl Store {
         Ok(())
     }
 
-    pub async fn set_credentials(
-        &self,
-        agent_id: &str,
-        password_hash: &str,
-        totp: Option<&[u8]>,
-    ) -> sqlx::Result<()> {
+    pub async fn set_credentials(&self, agent_id: &str, password_hash: &str) -> sqlx::Result<()> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("update agents set password_hash = ?, totp_secret = ? where id = ?")
+        sqlx::query("update agents set password_hash = ?, totp_secret = null where id = ?")
             .bind(password_hash)
-            .bind(totp)
             .bind(agent_id)
             .execute(&mut *tx)
             .await?;
@@ -385,15 +365,6 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         tx.commit().await
-    }
-
-    pub async fn set_bundle_cursor(&self, agent_id: &str, cursor: &str) -> sqlx::Result<()> {
-        sqlx::query("update agents set last_bundle_cursor = ? where id = ?")
-            .bind(cursor)
-            .bind(agent_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
     }
 
     // ---- api keys ----
@@ -485,93 +456,6 @@ impl Store {
     pub async fn delete_session(&self, token: &str) -> sqlx::Result<()> {
         sqlx::query("delete from sessions where id_hash = ?")
             .bind(sha256(token.as_bytes()))
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    // ---- device codes ----
-
-    pub async fn create_device_code(
-        &self,
-        org_id: &str,
-        agent_name: &str,
-        ttl: i64,
-    ) -> sqlx::Result<(String, String)> {
-        let device_code = crate::crypto::random_token(32);
-        for _ in 0..5 {
-            let user_code = crate::crypto::user_code();
-            let r = sqlx::query("insert into device_codes (device_code_hash, user_code, org_id, agent_name, status, expires_at) values (?,?,?,?, 'pending', ?)")
-                .bind(sha256(device_code.as_bytes()))
-                .bind(&user_code)
-                .bind(org_id)
-                .bind(agent_name)
-                .bind(now() + ttl)
-                .execute(&self.pool)
-                .await;
-            match r {
-                Ok(_) => return Ok((device_code, user_code)),
-                Err(sqlx::Error::Database(e)) if e.is_unique_violation() => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Err(sqlx::Error::Protocol(
-            "could not allocate a unique user code".into(),
-        ))
-    }
-
-    pub async fn device_by_code(&self, device_code: &str) -> sqlx::Result<Option<DeviceCode>> {
-        sqlx::query_as("select * from device_codes where device_code_hash = ?")
-            .bind(sha256(device_code.as_bytes()))
-            .fetch_optional(&self.pool)
-            .await
-    }
-
-    pub async fn device_by_user_code(
-        &self,
-        org_id: &str,
-        user_code: &str,
-    ) -> sqlx::Result<Option<DeviceCode>> {
-        sqlx::query_as("select * from device_codes where org_id = ? and user_code = ?")
-            .bind(org_id)
-            .bind(user_code)
-            .fetch_optional(&self.pool)
-            .await
-    }
-
-    pub async fn pending_devices(&self, org_id: &str) -> sqlx::Result<Vec<DeviceCode>> {
-        sqlx::query_as("select * from device_codes where org_id = ? and status = 'pending' and expires_at > ? order by expires_at")
-            .bind(org_id)
-            .bind(now())
-            .fetch_all(&self.pool)
-            .await
-    }
-
-    pub async fn set_device_status(
-        &self,
-        hash: &[u8],
-        status: &str,
-        agent_id: Option<&str>,
-    ) -> sqlx::Result<()> {
-        sqlx::query("update device_codes set status = ?, agent_id = coalesce(?, agent_id) where device_code_hash = ?")
-            .bind(status)
-            .bind(agent_id)
-            .bind(hash)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    /// Marks an approved code used. Returns false if another poll already used it.
-    pub async fn use_device_code(&self, hash: &[u8]) -> sqlx::Result<bool> {
-        let r = sqlx::query("update device_codes set status = 'used' where device_code_hash = ? and status = 'approved'").bind(hash).execute(&self.pool).await?;
-        Ok(r.rows_affected() == 1)
-    }
-
-    pub async fn touch_device_poll(&self, hash: &[u8]) -> sqlx::Result<()> {
-        sqlx::query("update device_codes set last_poll = ? where device_code_hash = ?")
-            .bind(now())
-            .bind(hash)
             .execute(&self.pool)
             .await?;
         Ok(())

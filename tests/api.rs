@@ -63,7 +63,7 @@ async fn setup(writes_per_hour: i64) -> T {
     let hash = pas::crypto::hash_password("correct horse battery staple");
     let agent = st
         .store
-        .create_agent(&org.id, "grok", "other", Some(&hash), None)
+        .create_agent(&org.id, "grok", "other", Some(&hash))
         .await
         .unwrap();
     let key = st.store.create_api_key(&agent.id, 86400).await.unwrap();
@@ -545,177 +545,34 @@ async fn browser_login_csrf_and_edit_form() {
 }
 
 #[tokio::test]
-async fn totp_login() {
-    let t = setup(1000).await;
-    let secret = pas::crypto::totp::new_secret();
-    let enc = pas::crypto::encrypt(&[9u8; 32], &secret);
-    let hash = pas::crypto::hash_password("pw-for-instinct-0123456789");
-    t.st.store
-        .create_agent(&t.org_id, "instinct", "other", Some(&hash), Some(&enc))
-        .await
-        .unwrap();
-    let form = [("content-type", "application/x-www-form-urlencoded")];
-
-    let r = t
-        .req(
-            "POST",
-            "/login",
-            &form,
-            "username=instinct%40dev&password=pw-for-instinct-0123456789",
-        )
-        .await;
-    assert_eq!(r.status, 401, "TOTP required");
-    let code = totp_rs::TOTP::new(
-        totp_rs::Algorithm::SHA1,
-        6,
-        1,
-        30,
-        secret,
-        Some("PAS".into()),
-        "instinct@dev".into(),
-    )
-    .unwrap()
-    .generate_current()
-    .unwrap();
-    let r = t
-        .req(
-            "POST",
-            "/login",
-            &form,
-            format!("username=instinct%40dev&password=pw-for-instinct-0123456789&totp={code}"),
-        )
-        .await;
-    assert_eq!(r.status, 200, "{}", r.body);
-}
-
-#[tokio::test]
-async fn device_code_flow() {
-    let t = setup(1000).await;
-    let r = t
-        .req(
-            "POST",
-            "/device",
-            &[("content-type", "application/json")],
-            r#"{"org":"dev","agent":"openclaw"}"#,
-        )
-        .await;
-    assert_eq!(r.status, 200, "{}", r.body);
-    let j = r.json();
-    let device_code = j["device_code"].as_str().unwrap().to_owned();
-    let user_code = j["user_code"].as_str().unwrap().to_owned();
-    let poll = format!(r#"{{"device_code":"{device_code}"}}"#);
-
-    let r = t
-        .req(
-            "POST",
-            "/device/token",
-            &[("content-type", "application/json")],
-            poll.clone(),
-        )
-        .await;
-    assert_eq!(r.status, 428);
-    let r = t
-        .req(
-            "POST",
-            "/device/token",
-            &[("content-type", "application/json")],
-            poll.clone(),
-        )
-        .await;
-    assert_eq!(r.status, 429, "polling faster than the interval");
-
-    // admin approves
-    let admin = t.admin_cookie().await;
-    let page = t
-        .req(
-            "GET",
-            "/device/approve",
-            &[("cookie", &admin), ("accept", "text/html")],
-            "",
-        )
-        .await;
-    assert!(page.body.contains(&user_code));
-    let csrf = csrf_from(&page.body);
-    let r = t
-        .req(
-            "POST",
-            "/device/approve",
-            &[
-                ("cookie", &admin),
-                ("content-type", "application/x-www-form-urlencoded"),
-            ],
-            format!("csrf={csrf}&user_code={user_code}&action=approve"),
-        )
-        .await;
-    assert_eq!(r.status, 200, "{}", r.body);
-
-    // the store says the last poll was just now; pretend 5 s passed
-    sqlx::query("update device_codes set last_poll = last_poll - 10")
-        .execute(&t.st.store.pool)
-        .await
-        .unwrap();
-    let r = t
-        .req(
-            "POST",
-            "/device/token",
-            &[("content-type", "application/json")],
-            poll.clone(),
-        )
-        .await;
-    assert_eq!(r.status, 200, "{}", r.body);
-    let token = r.json()["token"].as_str().unwrap().to_owned();
-    assert!(token.starts_with("pdt_"));
-    assert_eq!(
-        t.req(
-            "POST",
-            "/device/token",
-            &[("content-type", "application/json")],
-            poll
-        )
-        .await
-        .status,
-        410,
-        "one-time"
-    );
-
-    let auth = format!("Bearer {token}");
-    let h = [("authorization", auth.as_str())];
-    assert_eq!(t.req("GET", "/fs/README.md", &h, "").await.status, 200);
-    assert_eq!(
-        t.req("PUT", "/fs/notes/from-openclaw.md", &h, "hi\n")
-            .await
-            .status,
-        201
-    );
-    assert_eq!(
-        t.req("PUT", "/fs/notes/from-openclaw.md", &h, "overwrite\n")
-            .await
-            .status,
-        403,
-        "create only"
-    );
-    assert_eq!(
-        t.req("DELETE", "/fs/notes/from-openclaw.md", &h, "")
-            .await
-            .status,
-        403
-    );
-    assert_eq!(
-        t.req("POST", "/fs/notes/from-openclaw.md?mv=notes/x.md", &h, "")
-            .await
-            .status,
-        403
-    );
-}
-
-#[tokio::test]
 async fn admin_pages_and_agent_creation() {
     let t = setup(1000).await;
     let admin = t.admin_cookie().await;
     let home = t.req("GET", "/", &[("cookie", &admin)], "").await;
     assert!(home.body.contains("Memory of Dev Owner"), "{}", home.body);
+    // Navbar only exposes core agent-native admin links.
+    assert!(home.body.contains("href=\"/agents\"") && home.body.contains("href=\"/reviews\""));
+    assert!(home.body.contains("href=\"/audit\"") && home.body.contains("href=\"/fs/\""));
+    for removed in [
+        "/device",
+        "/device/approve",
+        "/import",
+        "/bundle",
+        "/paste",
+        "/undo",
+    ] {
+        assert!(!home.body.contains(&format!("href=\"{removed}\"")));
+        assert_eq!(
+            t.req("GET", removed, &[("cookie", &admin)], "")
+                .await
+                .status,
+            404,
+            "{removed} should be removed"
+        );
+    }
 
     let page = t.req("GET", "/agents", &[("cookie", &admin)], "").await;
+    assert!(!page.body.contains("TOTP"));
     let csrf = csrf_from(&page.body);
     let r = t
         .req(
@@ -725,11 +582,11 @@ async fn admin_pages_and_agent_creation() {
                 ("cookie", &admin),
                 ("content-type", "application/x-www-form-urlencoded"),
             ],
-            format!("csrf={csrf}&name=muse&totp=on"),
+            format!("csrf={csrf}&name=muse"),
         )
         .await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert!(r.body.contains("muse@dev") && r.body.contains("otpauth://totp/"));
+    assert!(r.body.contains("muse@dev") && !r.body.contains("otpauth://totp/"));
 
     // agents can't use admin pages
     let auth = format!("Bearer {}", t.key);
@@ -740,71 +597,8 @@ async fn admin_pages_and_agent_creation() {
         403
     );
 
-    // L0 paste: preview, then commit as an agent
-    let paste = t.req("GET", "/paste", &[("cookie", &admin)], "").await;
-    let csrf = csrf_from(&paste.body);
-    let agent =
-        t.st.store
-            .agent_by_name(&t.org_id, "grok")
-            .await
-            .unwrap()
-            .unwrap();
-    let token = "ghp_1a2B3c4D5e6F7g8H9i0JkLmNoPqRsTuVwXyZ";
-    let text = urlencoding::encode(&format!(
-        "=== people/dad.md\n# Dad\n- Golf on Sundays\n{token}\n"
-    ))
-    .into_owned();
-    let form = [
-        ("cookie", admin.as_str()),
-        ("content-type", "application/x-www-form-urlencoded"),
-    ];
-    let r = t
-        .req(
-            "POST",
-            "/paste",
-            &form,
-            format!("csrf={csrf}&step=preview&agent={}&text={text}", agent.id),
-        )
-        .await;
-    assert!(!r.body.contains(token));
-    assert!(r.body.contains("masked github-pat on line 3"));
-    assert!(r.body.contains("+- Golf on Sundays"), "{}", r.body);
-    let r = t
-        .req(
-            "POST",
-            "/paste",
-            &form,
-            format!("csrf={csrf}&step=commit&agent={}&text={text}", agent.id),
-        )
-        .await;
-    assert!(r.body.contains("committed as grok"), "{}", r.body);
-    assert!(
-        t.api("GET", "/fs/people/dad.md", &[], "")
-            .await
-            .body
-            .contains("Golf")
-    );
-
-    // L0 bundle
-    let r = t
-        .req(
-            "POST",
-            "/bundle",
-            &form,
-            format!(
-                "csrf={csrf}&agent={}&limit=8000&file=people/dad.md",
-                agent.id
-            ),
-        )
-        .await;
-    assert!(
-        r.body.contains("=== people/dad.md") && r.body.contains("Remember all of this"),
-        "{}",
-        r.body
-    );
-
     let r = t.req("GET", "/audit", &[("cookie", &admin)], "").await;
-    assert!(r.body.contains("paste"));
+    assert!(r.body.contains("agent_create"));
 }
 
 /// 8 agents × 25 read-modify-write appends to 5 shared files, using If-Match and retrying
@@ -1440,15 +1234,16 @@ async fn prompts_credentials_page_and_readme_upgrade() {
     assert_eq!(pas::views::ago(59), "just now");
     assert_eq!(pas::views::ago(3 * 3600 + 5), "3 h ago");
 
-    // Import context page.
-    let r = t
-        .req("GET", "/import?source=my+Drive", &[("cookie", &admin)], "")
+    // Onboarding discovery prompt covers two-way sync and points agents to /prompts/import.
+    let onboard = t
+        .req("GET", "/prompts/onboard?org=dev&agent=marley", &[], "")
         .await;
+    assert_eq!(onboard.status, 200);
     assert!(
-        r.body
-            .contains("/prompts/import?source=my%20Drive&amp;origin=my-drive"),
+        onboard.body.contains("dump everything worth keeping")
+            && onboard.body.contains("/prompts/import?source="),
         "{}",
-        r.body
+        onboard.body
     );
 
     // README upgrade: one pas commit, then a no-op.
@@ -1599,7 +1394,7 @@ async fn selective_owner_review_queue_and_lifecycle() {
     // Second agent to verify review status isolation.
     let muse =
         t.st.store
-            .create_agent(&t.org_id, "muse", "muse", None, None)
+            .create_agent(&t.org_id, "muse", "muse", None)
             .await
             .unwrap();
     let muse_key = t.st.store.create_api_key(&muse.id, 86400).await.unwrap();
@@ -1981,7 +1776,7 @@ async fn selective_owner_undo_preserves_other_work() {
             .unwrap();
     let muse =
         t.st.store
-            .create_agent(&t.org_id, "muse", "muse", None, None)
+            .create_agent(&t.org_id, "muse", "muse", None)
             .await
             .unwrap();
     let muse_key = t.st.store.create_api_key(&muse.id, 86400).await.unwrap();
@@ -2133,17 +1928,39 @@ async fn selective_owner_undo_preserves_other_work() {
         .await
         .unwrap();
 
-    // Non-owner agent cannot access /undo.
-    assert_eq!(t.api("GET", "/undo", &[], "").await.status, 403);
+    // Non-owner agent cannot access /agents/{id}/undo.
+    assert_eq!(
+        t.api("GET", &format!("/agents/{}/undo", grok.id), &[], "")
+            .await
+            .status,
+        403
+    );
 
-    // Revoke grok first — owner must still be able to undo a revoked agent's writes!
+    // Revoke grok first — owner can still open Manage and undo a revoked agent's writes!
     t.st.store.revoke_agent(&grok.id).await.unwrap();
+    let manage_revoked = t
+        .req(
+            "GET",
+            &format!("/agents/{}/manage", grok.id),
+            &[("cookie", &admin)],
+            "",
+        )
+        .await;
+    assert_eq!(manage_revoked.status, 200, "{}", manage_revoked.body);
+    assert!(
+        manage_revoked.body.contains("Undo writes")
+            && manage_revoked
+                .body
+                .contains(&format!("/agents/{}/undo", grok.id)),
+        "{}",
+        manage_revoked.body
+    );
 
     // Preview undo as owner.
     let preview = t
         .req(
             "GET",
-            &format!("/undo?agent={}&since={cutoff}&format=json", grok.id),
+            &format!("/agents/{}/undo?since={cutoff}&format=json", grok.id),
             &[("cookie", &admin)],
             "",
         )
@@ -2196,16 +2013,13 @@ async fn selective_owner_undo_preserves_other_work() {
     let stale_apply = t
         .req(
             "POST",
-            "/undo",
+            &format!("/agents/{}/undo", grok.id),
             &[
                 ("cookie", &admin),
                 ("accept", "application/json"),
                 ("content-type", "application/x-www-form-urlencoded"),
             ],
-            format!(
-                "csrf={csrf}&agent={}&since={cutoff}&expected_head=deadbeef",
-                grok.id
-            ),
+            format!("csrf={csrf}&since={cutoff}&expected_head=deadbeef"),
         )
         .await;
     assert_eq!(stale_apply.status, 409, "{}", stale_apply.body);
@@ -2215,16 +2029,13 @@ async fn selective_owner_undo_preserves_other_work() {
     let applied = t
         .req(
             "POST",
-            "/undo",
+            &format!("/agents/{}/undo", grok.id),
             &[
                 ("cookie", &admin),
                 ("accept", "application/json"),
                 ("content-type", "application/x-www-form-urlencoded"),
             ],
-            format!(
-                "csrf={csrf}&agent={}&since={cutoff}&expected_head={expected_head}",
-                grok.id
-            ),
+            format!("csrf={csrf}&since={cutoff}&expected_head={expected_head}"),
         )
         .await;
     assert_eq!(applied.status, 200, "{}", applied.body);
@@ -2382,7 +2193,7 @@ async fn selective_undo_refuses_truncated_history() {
     let preview = t
         .req(
             "GET",
-            &format!("/undo?agent={}&since=0&format=json", grok.id),
+            &format!("/agents/{}/undo?since=0&format=json", grok.id),
             &[("cookie", &admin)],
             "",
         )
@@ -2398,13 +2209,13 @@ async fn selective_undo_refuses_truncated_history() {
     let apply = t
         .req(
             "POST",
-            "/undo",
+            &format!("/agents/{}/undo", grok.id),
             &[
                 ("cookie", &admin),
                 ("accept", "application/json"),
                 ("content-type", "application/x-www-form-urlencoded"),
             ],
-            format!("csrf={csrf}&agent={}&since=0&expected_head={h}", grok.id),
+            format!("csrf={csrf}&since=0&expected_head={h}"),
         )
         .await;
     assert_eq!(apply.status, 422, "{}", apply.body);

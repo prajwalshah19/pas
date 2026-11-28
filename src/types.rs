@@ -175,15 +175,6 @@ impl OrgSlug {
     }
 }
 
-/// What a request may do with memory files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Scope {
-    /// Read, create, update, delete, move.
-    Full,
-    /// Device-code tokens: read everything, create new files only.
-    Device,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

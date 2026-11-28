@@ -201,7 +201,7 @@ fn back_link(method: &axum::http::Method, path: &str) -> String {
         return format!("/edit/{p}");
     }
     match path {
-        "/login" | "/device/approve" | "/bundle" | "/paste" | "/import" | "/audit" => path.into(),
+        "/login" | "/audit" | "/reviews" => path.into(),
         _ => "/".into(),
     }
 }

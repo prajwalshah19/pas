@@ -3,7 +3,7 @@
 
 use crate::repo::{Entry, EntryKind};
 use crate::review::ReviewItemPreview;
-use crate::store::{Agent, AuditRow, DeviceCode, Org, Review};
+use crate::store::{Agent, AuditRow, Org, Review};
 use crate::undo::UndoPlan;
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 
@@ -30,9 +30,8 @@ fn page(title: &str, back: Option<&str>, nav: Option<Markup>, body: Markup) -> M
 
 fn admin_nav() -> Markup {
     html! {
-        nav { a href="/" { "Home" } " · " a href="/agents" { "Agents" } " · " a href="/reviews" { "Reviews" } " · " a href="/undo" { "Undo" } " · " a href="/device/approve" { "Device codes" } " · "
-              a href="/import" { "Import context" } " · " a href="/bundle" { "Copy for an agent" } " · " a href="/paste" { "Paste updates" } " · " a href="/audit" { "Audit" } " · "
-              a href="/fs/" { "Files" } " · "
+        nav { a href="/" { "Home" } " · " a href="/agents" { "Agents" } " · " a href="/reviews" { "Reviews" } " · "
+              a href="/audit" { "Audit" } " · " a href="/fs/" { "Files" } " · "
               form method="post" action="/logout" style="display:inline" { button { "Sign out" } } }
         hr;
     }
@@ -188,7 +187,6 @@ pub fn login(error: Option<&str>) -> Markup {
             form method="post" action="/login" {
                 p { label { "Username " input name="username" autocomplete="username" required; } }
                 p { label { "Password " input type="password" name="password" autocomplete="current-password" required; } }
-                p { label { "One-time code (only if set up) " input name="totp" inputmode="numeric" autocomplete="one-time-code"; } }
                 p { button type="submit" { "Sign in" } }
             }
             p { "Admins: " a href="/" { "sign in with GitHub" } "." }
@@ -323,31 +321,6 @@ pub fn setup(v: SetupView) -> Markup {
     )
 }
 
-pub fn import_page(source: Option<&str>, result: Option<(&str, &str)>) -> Markup {
-    page(
-        "Import context",
-        Some("/"),
-        Some(admin_nav()),
-        html! {
-            h1 { "Import context" }
-            p { "Bring context from anywhere (a Drive folder, Notion, an export, another agent's memory) into PAS as originals, with text copies, a manifest, and hubs. The agent doing the import needs access to the source." }
-            form method="get" action="/import" {
-                p { label { "What to import " input name="source" size="60" value=(source.unwrap_or("")) placeholder="my Google Drive folder \"Instinct\", including nested folders" required; } }
-                p { label { "Short name for it (optional) " input name="origin" placeholder="google-drive"; } }
-                p { button { "Build import prompt" } }
-            }
-            @if let Some((line, prompt)) = result {
-                h2 { "Send this to the agent" }
-                pre { "Follow the instructions at " (line) }
-                details {
-                    summary { "Full import prompt" }
-                    textarea rows="40" readonly { (prompt) }
-                }
-            }
-        },
-    )
-}
-
 /// Agents sync every 30–60 minutes; past this, the Agents page marks the last sync late.
 const SYNC_LATE_SECS: i64 = 2 * 3600;
 
@@ -375,13 +348,12 @@ pub fn agents_page(
         html! {
             h1 { "Agents" }
             table {
-                tr { th { "Name" } th { "Type" } th { "Login" } th { "TOTP" } th { "First sync" } th { "Last sync" } th { "Created" } }
+                tr { th { "Name" } th { "Type" } th { "Login" } th { "First sync" } th { "Last sync" } th { "Created" } }
                 @for a in agents {
                     tr {
                         td { (a.name) @if a.revoked_at.is_some() { " (revoked)" } }
                         td { (crate::types::provider(&a.provider).label) }
-                        td { @if a.password_hash.is_some() { code { (a.name) "@" (slug) } } @else { "device only" } }
-                        td { @if a.totp_secret.is_some() { "on" } @else { "off" } }
+                        td { code { (a.name) "@" (slug) } }
                         @match syncs.get(&a.name) {
                             Some((first, last)) => {
                                 td title=(fmt_time(*first)) { (fmt_time(*first).get(..10).unwrap_or("")) }
@@ -395,9 +367,7 @@ pub fn agents_page(
                         td {
                             div style="display:flex;align-items:flex-start;justify-content:space-between;gap:1em" {
                                 span { (fmt_time(a.created_at)) }
-                                @if a.revoked_at.is_none() {
-                                    a href={ "/agents/" (a.id) "/manage" } aria-label={ "Manage " (a.name) } title={ "Manage " (a.name) } { "↗" }
-                                }
+                                a href={ "/agents/" (a.id) "/manage" } aria-label={ "Manage " (a.name) } title={ "Manage " (a.name) } { "↗" }
                             }
                         }
                     }
@@ -411,7 +381,6 @@ pub fn agents_page(
                     @for p in crate::types::PROVIDERS { option value=(p.id) { (p.label) } }
                 } } }
                 p { label { "Name " input name="name" placeholder="e.g. marley" required; } }
-                p { label { input type="checkbox" name="totp"; " Require a one-time code (only if the agent's vault supports TOTP)" } }
                 p { button { "Create" } }
             }
         },
@@ -422,8 +391,6 @@ pub struct Credentials<'a> {
     pub provider: &'a str,
     pub username: Option<&'a str>,
     pub password: Option<&'a str>,
-    pub totp_secret: Option<&'a str>,
-    pub totp_uri: Option<&'a str>,
     pub api_key: Option<&'a str>,
     /// (one-line instruction, full onboarding prompt) for this agent.
     pub prompt: Option<(&'a str, &'a str)>,
@@ -441,7 +408,7 @@ pub fn credentials(c: Credentials) -> Markup {
             h1 { "Save these in the agent's vault now" }
             p class="note" { "They won't be shown again. Don't paste them into the agent's chat." }
             table {
-                @for (label, id, value) in [("Username", "username", c.username), ("Password", "password", c.password), ("TOTP secret", "totp", c.totp_secret), ("TOTP URI", "totp-uri", c.totp_uri), ("API key", "api-key", c.api_key)] {
+                @for (label, id, value) in [("Username", "username", c.username), ("Password", "password", c.password), ("API key", "api-key", c.api_key)] {
                     @if let Some(v) = value {
                         tr { th { label for=(id) { (label) } } td {
                             input id=(id) type=(if id == "username" { "text" } else { "password" }) readonly value=(v);
@@ -516,6 +483,31 @@ fn contact_form(agent: &Agent, csrf: &str) -> Markup {
     }
 }
 
+fn undo_form(agent: &Agent, preset: &str, since_input: &str) -> Markup {
+    html! {
+        form method="get" action={ "/agents/" (agent.id) "/undo" } {
+            p {
+                label {
+                    "Window "
+                    select name="preset" {
+                        option value="1h" selected[preset == "1h"] { "Last 1 hour" }
+                        option value="24h" selected[preset == "24h"] { "Last 24 hours" }
+                        option value="7d" selected[preset == "7d"] { "Last 7 days" }
+                        option value="30d" selected[preset == "30d"] { "Last 30 days" }
+                        option value="all" selected[preset == "all"] { "All recent history" }
+                    }
+                }
+                " "
+                label {
+                    "or exact UTC time "
+                    input name="since" value=(since_input) placeholder="YYYY-MM-DD or YYYY-MM-DD HH:MM";
+                }
+            }
+            p { button { "Preview undo" } }
+        }
+    }
+}
+
 pub fn manage_agent(agent: &Agent, csrf: &str, line: &str, prompt: &str) -> Markup {
     page(
         "Manage agent",
@@ -523,117 +515,19 @@ pub fn manage_agent(agent: &Agent, csrf: &str, line: &str, prompt: &str) -> Mark
         Some(admin_nav()),
         html! {
             h1 { "Manage " (agent.name) }
-            (handoff(&agent.provider, agent.contact.as_deref(), line, prompt))
-            @if crate::types::provider(&agent.provider).texts.is_some() { (contact_form(agent, csrf)) }
-            h2 { "Manage" }
-                                    form method="post" action={ "/agents/" (agent.id) "/key" } { input type="hidden" name="csrf" value=(csrf); button { "New API key" } }
-                                    form method="post" action={ "/agents/" (agent.id) "/reset" } { input type="hidden" name="csrf" value=(csrf); input type="hidden" name="totp" value=(if agent.totp_secret.is_some() { "on" } else { "" }); button { "New password" } }
-                                    form method="post" action={ "/agents/" (agent.id) "/revoke" } { input type="hidden" name="csrf" value=(csrf); button { "Revoke" } }
-                                    p { a href={ "/undo?agent=" (agent.id) } { "Undo writes from " (agent.name) } }
-        },
-    )
-}
-
-pub fn device_approve(pending: &[DeviceCode], csrf: &str, message: Option<&str>) -> Markup {
-    page(
-        "Device codes",
-        Some("/"),
-        Some(admin_nav()),
-        html! {
-            h1 { "Approve a device code" }
-            @if let Some(m) = message { p class="ok" { (m) } }
-            p { "An agent without a vault asked for access. Check the name and code match what it showed you." }
-            @if pending.is_empty() { p { "No pending codes." } }
-            @for d in pending {
-                form method="post" action="/device/approve" {
-                    input type="hidden" name="csrf" value=(csrf);
-                    input type="hidden" name="user_code" value=(d.user_code);
-                    p { strong { (d.agent_name) } " · code " code { (d.user_code) } " · expires " (fmt_time(d.expires_at)) " UTC " }
-                    button name="action" value="approve" { "Approve (24 h, read + create only)" } " "
-                    button name="action" value="deny" { "Deny" }
-                }
+            @if let Some(revoked) = agent.revoked_at {
+                p.note { "This agent was revoked on " (fmt_time(revoked)) " UTC." }
+            } @else {
+                (handoff(&agent.provider, agent.contact.as_deref(), line, prompt))
+                @if crate::types::provider(&agent.provider).texts.is_some() { (contact_form(agent, csrf)) }
+                h2 { "Manage" }
+                form method="post" action={ "/agents/" (agent.id) "/key" } { input type="hidden" name="csrf" value=(csrf); button { "New API key" } }
+                form method="post" action={ "/agents/" (agent.id) "/reset" } { input type="hidden" name="csrf" value=(csrf); button { "New password" } }
+                form method="post" action={ "/agents/" (agent.id) "/revoke" } { input type="hidden" name="csrf" value=(csrf); button { "Revoke" } }
             }
-        },
-    )
-}
-
-pub fn bundle_form(files: &[Entry], agents: &[Agent], csrf: &str) -> Markup {
-    page(
-        "Copy for an agent",
-        Some("/"),
-        Some(admin_nav()),
-        html! {
-            h1 { "Copy memory for an agent (L0)" }
-            form method="post" action="/bundle" {
-                input type="hidden" name="csrf" value=(csrf);
-                p { label { "Agent " select name="agent" { option value="" { "(none)" } @for a in agents { @if a.revoked_at.is_none() { option value=(a.id) { (a.name) } } } } } }
-                p { label { "Size limit (characters) " input name="limit" value="8000"; } }
-                p { "Files:" }
-                @for f in files { @if f.path != "README.md" { label { input type="checkbox" name="file" value=(f.path) checked[f.path == "profile.md"]; " " (f.path) } br; } }
-                p { button { "Build bundle" } }
-            }
-        },
-    )
-}
-
-pub fn bundle_result(text: &str, changed_since_last: Option<&[String]>) -> Markup {
-    page(
-        "Bundle",
-        Some("/bundle"),
-        Some(admin_nav()),
-        html! {
-            h1 { "Copy this into the agent" }
-            @if let Some(c) = changed_since_last {
-                p { "Changed since this agent's last bundle: " @if c.is_empty() { "nothing" } @else { (c.join(", ")) } }
-            }
-            textarea rows="30" readonly { (text) }
-        },
-    )
-}
-
-pub fn paste_form(agents: &[Agent], csrf: &str, text: &str, error: Option<&str>) -> Markup {
-    page(
-        "Paste updates",
-        Some("/"),
-        Some(admin_nav()),
-        html! {
-            h1 { "Paste updates from an agent (L0)" }
-            p { "One block per file: a line " code { "=== <path>" } " followed by the file's full new content." }
-            @if let Some(e) = error { p class="note" { (e) } }
-            form method="post" action="/paste" {
-                input type="hidden" name="csrf" value=(csrf);
-                input type="hidden" name="step" value="preview";
-                p { label { "From agent " select name="agent" required { @for a in agents { @if a.revoked_at.is_none() { option value=(a.id) { (a.name) } } } } } }
-                textarea name="text" rows="20" { (text) }
-                p { button { "Preview" } }
-            }
-        },
-    )
-}
-
-pub fn paste_preview(
-    diffs: &[(String, String)],
-    agent_id: &str,
-    agent_name: &str,
-    text: &str,
-    csrf: &str,
-    notices: &[String],
-) -> Markup {
-    page(
-        "Review updates",
-        Some("/paste"),
-        Some(admin_nav()),
-        html! {
-            h1 { "Review: " (diffs.len()) " file(s) from " (agent_name) }
-            @for notice in notices { p { (notice) } }
-            @for (path, diff) in diffs { h3 { (path) } pre { (diff) } }
-            form method="post" action="/paste" {
-                input type="hidden" name="csrf" value=(csrf);
-                input type="hidden" name="step" value="commit";
-                input type="hidden" name="agent" value=(agent_id);
-                input type="hidden" name="text" value=(text);
-                button { "Commit these changes" }
-            }
+            h2 { "Undo writes" }
+            p { "Revert changes made by " (agent.name) " since a cutoff time as a new forward commit. Files modified later by another author are skipped." }
+            (undo_form(agent, "24h", ""))
         },
     )
 }
@@ -805,68 +699,37 @@ pub fn review_status(rev: &Review, status: &str, paths: &[&str]) -> Markup {
 }
 
 pub struct UndoView<'a> {
-    pub agents: &'a [Agent],
-    pub selected_agent: Option<&'a str>,
+    pub agent: &'a Agent,
     pub since_input: &'a str,
     pub preset: &'a str,
     pub csrf: &'a str,
     pub error: Option<&'a str>,
     pub notice: Option<&'a str>,
-    pub plan: Option<(&'a Agent, &'a str, &'a UndoPlan)>,
+    pub plan: Option<(&'a str, &'a UndoPlan)>,
 }
 
 pub fn undo_page(v: UndoView) -> Markup {
+    let manage_href = format!("/agents/{}/manage", v.agent.id);
     page(
-        "Undo agent writes",
-        Some("/"),
+        &format!("Undo {}", v.agent.name),
+        Some(&manage_href),
         Some(admin_nav()),
         html! {
-            h1 { "Undo agent writes" }
-            p { "Revert one agent's changes since a point in time as a new forward commit. Files later edited by another author are skipped and listed as conflicts." }
+            h1 { "Undo writes from " (v.agent.name) @if v.agent.revoked_at.is_some() { " (revoked)" } }
+            p { "Revert changes made by " (v.agent.name) " since a point in time as a new forward commit. Files later edited by another author are skipped and listed as conflicts." }
             @if let Some(e) = v.error { p.note { (e) } }
             @if let Some(n) = v.notice { p.note { (n) } }
-            form method="get" action="/undo" {
-                p {
-                    label {
-                        "Agent "
-                        select name="agent" required {
-                            @for a in v.agents {
-                                option value=(a.id) selected[v.selected_agent == Some(a.id.as_str()) || v.selected_agent == Some(a.name.as_str())] {
-                                    (a.name) @if a.revoked_at.is_some() { " (revoked)" }
-                                }
-                            }
-                        }
-                    }
-                }
-                p {
-                    label {
-                        "Window "
-                        select name="preset" {
-                            option value="1h" selected[v.preset == "1h"] { "Last 1 hour" }
-                            option value="24h" selected[v.preset == "24h"] { "Last 24 hours" }
-                            option value="7d" selected[v.preset == "7d"] { "Last 7 days" }
-                            option value="30d" selected[v.preset == "30d"] { "Last 30 days" }
-                            option value="all" selected[v.preset == "all"] { "All recent history" }
-                        }
-                    }
-                    " "
-                    label {
-                        "or exact UTC time "
-                        input name="since" value=(v.since_input) placeholder="YYYY-MM-DD or YYYY-MM-DD HH:MM";
-                    }
-                }
-                p { button { "Preview undo" } }
-            }
-            @if let Some((agent, since_label, plan)) = v.plan {
+            (undo_form(v.agent, v.preset, v.since_input))
+            @if let Some((since_label, plan)) = v.plan {
                 hr;
-                h2 { "Preview: undo " (agent.name) " since " (since_label) " UTC" }
+                h2 { "Preview: undo " (v.agent.name) " since " (since_label) " UTC" }
                 p { "Current head: " code { (short(&plan.head)) } }
                 @if let Some(w) = &plan.warning {
                     p.note { (w) }
                 } @else if plan.target_commits.is_empty() {
-                    p { "No commits by " (agent.name) " since " (since_label) " UTC." }
+                    p { "No commits by " (v.agent.name) " since " (since_label) " UTC." }
                 } @else {
-                    p { (plan.target_commits.len()) " commit(s) by " (agent.name) " in this window." }
+                    p { (plan.target_commits.len()) " commit(s) by " (v.agent.name) " in this window." }
                     @if !plan.conflicts.is_empty() {
                         h3 { "Skipped conflicts (" (plan.conflicts.len()) ")" }
                         p.note { "These files were changed later by another author and will not be overwritten:" }
@@ -891,9 +754,8 @@ pub fn undo_page(v: UndoView) -> Markup {
                                 pre { (diff) }
                             }
                         }
-                        form method="post" action="/undo" {
+                        form method="post" action={ "/agents/" (v.agent.id) "/undo" } {
                             input type="hidden" name="csrf" value=(v.csrf);
-                            input type="hidden" name="agent" value=(agent.id);
                             input type="hidden" name="since" value=(plan.since);
                             input type="hidden" name="expected_head" value=(plan.head);
                             button { "Undo these changes" }
