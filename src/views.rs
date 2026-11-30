@@ -209,6 +209,72 @@ pub fn landing(github: bool, dev: bool) -> Markup {
     )
 }
 
+/// A GitHub-backed instance that has no GitHub App yet.
+pub fn first_run() -> Markup {
+    page(
+        "Set up PAS",
+        None,
+        None,
+        html! {
+            h1 { "Set up this PAS instance" }
+            p { "PAS runs as a GitHub App that you own. It reads and writes only the one repo you install it on." }
+            p { a href="/setup/github-app" { "Create the GitHub App" } " (one click on GitHub, then you're back here)." }
+            p class="note" { "Registered an App by hand instead? Set " code { "GITHUB_APP_ID" } " and the other " code { "GITHUB_*" } " variables and restart." }
+        },
+    )
+}
+
+pub fn app_setup_blocked(base_url: &str) -> Markup {
+    page(
+        "Set up PAS",
+        Some("/"),
+        None,
+        html! {
+            h1 { "One setting first" }
+            p { "Before this instance creates its GitHub App, tell it who owns it: set "
+                code { "PAS_ALLOWED_USERS" } " to your GitHub login (comma-separate several; list the organization instead if it will own the App), then restart PAS and open "
+                code { (base_url) "/setup/github-app" } " again." }
+            p class="note" { "This stops whoever reaches a new instance first from binding it to an App they own. The same list decides who may sign in as an admin." }
+        },
+    )
+}
+
+pub fn app_setup(action: &str, manifest: &str, org: Option<&str>) -> Markup {
+    page(
+        "Create the GitHub App",
+        Some("/"),
+        None,
+        html! {
+            h1 { "Create the GitHub App" }
+            p { "GitHub will show the App's settings: access to " strong { "Contents (read and write)" } " and " strong { "Metadata (read)" } " on only the repos you install it on, and push events. You can rename it there. "
+                @match org { Some(o) => { "It will belong to the organization " code { (o) } "." }, None => "It will belong to your GitHub account." } }
+            form method="post" action=(action) {
+                input type="hidden" name="manifest" value=(manifest);
+                button { "Create the App on GitHub" }
+            }
+            details {
+                summary { "Create it under a GitHub organization instead" }
+                form method="get" action="/setup/github-app" {
+                    p { label { "Organization " input name="org" pattern="[A-Za-z0-9-]+" required; } " " button { "Use this organization" } }
+                }
+            }
+        },
+    )
+}
+
+pub fn app_created(slug: &str, app_url: &str) -> Markup {
+    page(
+        "App created",
+        None,
+        None,
+        html! {
+            h1 { "GitHub App created" }
+            p class="ok" { "PAS now runs as " a href=(app_url) { code { (slug) } } ". Its credentials are saved in the data directory, readable only by PAS." }
+            p { a href="/auth/github" { "Sign in with GitHub" } " to connect your memory repo." }
+        },
+    )
+}
+
 pub struct Dashboard<'a> {
     pub org: &'a Org,
     pub agents: &'a [Agent],
@@ -299,11 +365,11 @@ pub fn setup(v: SetupView) -> Markup {
         html! {
             h1 { "Set up your memory" }
             ol {
-                li { "Create a private repo from the PAS template: "
+                li { "Create a private repo for your memory (or use one you have): "
                      @match &v.template_url { Some(u) => a href=(u) { "create repo" }, None => "(GitHub not configured)" } }
                 li { "Install the PAS GitHub App on " strong { "only that repo" } ": "
                      @match &v.install_url { Some(u) => a href=(u) { "install" }, None => "(GitHub not configured)" } }
-                li { "GitHub sends you back here and PAS connects the repo." }
+                li { "GitHub sends you back here and PAS connects the repo. An empty repo, or one without " code { "AGENTS.md" } ", gets the PAS starter files in one commit by " code { "pas" } "." }
             }
             @match &v.org.repo_full_name {
                 Some(r) => p class="ok" { "Connected: " code { (r) } },
