@@ -419,14 +419,14 @@ mod tests {
     #[test]
     fn frontmatter_autofills_missing_keys_and_skips_sources() {
         let (out, filled) = ensure_frontmatter(
-            "projects/conway.md",
+            "projects/demo.md",
             "agent:grok",
             "2026-11-28",
-            b"# Conway\nNotes\n".to_vec(),
+            b"# Demo\nNotes\n".to_vec(),
         );
         let s = String::from_utf8(out).unwrap();
         assert_eq!(filled, vec!["id", "source", "as_of", "status"]);
-        assert!(s.starts_with("---\nid: projects/conway.md\nsource: agent:grok\nas_of: 2026-11-28\nstatus: current\n---\n\n# Conway\n"));
+        assert!(s.starts_with("---\nid: projects/demo.md\nsource: agent:grok\nas_of: 2026-11-28\nstatus: current\n---\n\n# Demo\n"));
 
         // Partial frontmatter only fills missing keys.
         let partial = b"---\nid: custom-1\nstatus: historical\n---\nBody\n".to_vec();

@@ -198,6 +198,17 @@ pub trait RepoBackend: Send + Sync {
     async fn stage_blob(&self, r: &RepoRef, bytes: &[u8]) -> RepoResult<String>;
     /// Read a previously staged blob by its git blob SHA.
     async fn read_blob(&self, r: &RepoRef, blob_sha: &str) -> RepoResult<Option<Vec<u8>>>;
+    /// If the repo has no commits yet, creates `main` with `first` and returns `true`.
+    /// Returns `false` when `main` already exists. Backends without empty repos keep the default.
+    async fn initialize(
+        &self,
+        _r: &RepoRef,
+        _first: &Change,
+        _author: &Author,
+        _message: &str,
+    ) -> RepoResult<bool> {
+        Ok(false)
+    }
     /// Forget cached state for a repo (on a `push` webhook).
     fn invalidate(&self, _repo_id: i64) {}
     /// Unix time of the last successful backend call, for `/healthz`.

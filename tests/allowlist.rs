@@ -5,7 +5,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use pas::config::{Allowed, BackendKind, Config, GitHubConfig};
-use pas::repo::github::GitHub;
+use pas::repo::github::{GitHub, GitHubSlot};
 use pas::repo::memory::MemoryBackend;
 use pas::state::{AppState, Shared};
 use pas::store::Store;
@@ -35,13 +35,17 @@ async fn instance(server: &MockServer, allowed: Allowed) -> Shared {
         secret_key: [7u8; 32],
         backend: BackendKind::GitHub,
         github: Some(gh.clone()),
+        data_dir: std::env::temp_dir(),
+        github_api_url: server.uri(),
+        github_web_url: server.uri(),
+        template_repo: String::new(),
         allowed,
         writes_per_hour: 60,
         dev_login: false,
     };
     let store = Store::connect(&cfg.db_url).await.unwrap();
-    let github = Arc::new(GitHub::new(gh).unwrap());
-    AppState::new(cfg, store, Arc::new(MemoryBackend::new()), Some(github))
+    let slot = Arc::new(GitHubSlot::new(Some(GitHub::new(gh).unwrap())));
+    AppState::new(cfg, store, Arc::new(MemoryBackend::new()), Some(slot))
 }
 
 /// GitHub's side of sign-in: the code trade and `/user`, as `login` (id 42).

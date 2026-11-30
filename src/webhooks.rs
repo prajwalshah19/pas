@@ -13,7 +13,7 @@ pub async fn github(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<StatusCode> {
-    let gh = st.github.as_ref().ok_or(ApiError::NotFound)?;
+    let gh = st.github().ok_or(ApiError::NotFound)?;
     let sig = headers
         .get("x-hub-signature-256")
         .and_then(|v| v.to_str().ok())

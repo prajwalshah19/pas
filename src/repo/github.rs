@@ -2,14 +2,14 @@
 //! Agents never see any GitHub credential; the relay mints installation tokens here.
 
 use super::*;
-use crate::config::GitHubConfig;
+use crate::config::{AppCredentials, GitHubConfig};
 use base64::Engine;
 use reqwest::{Method, StatusCode, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 const TOKEN_TTL: i64 = 50 * 60;
 
@@ -795,6 +795,70 @@ impl RepoBackend for GitHub {
         Ok(Some(Self::decode_content(&v)?))
     }
 
+    async fn initialize(
+        &self,
+        r: &RepoRef,
+        first: &Change,
+        author: &Author,
+        message: &str,
+    ) -> RepoResult<bool> {
+        let repo = &r.full_name;
+        let main_ref = format!("/repos/{repo}/git/ref/heads/main");
+        match self.call(r, Method::GET, &main_ref, None).await? {
+            Some((s, _)) if s.is_success() => return Ok(false),
+            // GitHub answers 409 "Git Repository is empty." for a repo without commits.
+            Some((StatusCode::CONFLICT, _)) => {}
+            Some((s, v)) => return Err(other(format!("GET main: HTTP {s}: {}", v["message"]))),
+            None => {
+                return Err(other(
+                    "the repo has commits but no main branch; PAS reads and writes main",
+                ));
+            }
+        }
+        // The Git Data API refuses an empty repo; the Contents API makes its first commit.
+        let content = base64::engine::general_purpose::STANDARD
+            .encode(first.content.as_deref().unwrap_or_default());
+        let who = json!({ "name": author.name, "email": author.email });
+        let sha = match self
+            .call(
+                r,
+                Method::PUT,
+                &format!("/repos/{repo}/contents/{}", first.path),
+                Some(json!({ "message": message, "content": content, "author": who, "committer": who })),
+            )
+            .await?
+        {
+            Some((s, v)) if s.is_success() => v["commit"]["sha"]
+                .as_str()
+                .ok_or_else(|| other("first commit without sha"))?
+                .to_owned(),
+            Some((s, v)) => {
+                return Err(other(format!("first commit: HTTP {s}: {}", v["message"])));
+            }
+            None => return Err(RepoError::NoAccess),
+        };
+        // That commit lands on the account's default branch name; PAS needs `main`.
+        if self.get_ok(r, &main_ref).await?.is_none() {
+            match self
+                .call(
+                    r,
+                    Method::POST,
+                    &format!("/repos/{repo}/git/refs"),
+                    Some(json!({ "ref": "refs/heads/main", "sha": sha })),
+                )
+                .await?
+            {
+                Some((s, _)) if s.is_success() => {}
+                Some((s, v)) => {
+                    return Err(other(format!("create main: HTTP {s}: {}", v["message"])));
+                }
+                None => return Err(RepoError::NoAccess),
+            }
+        }
+        self.heads.lock().unwrap().remove(&r.repo_id);
+        Ok(true)
+    }
+
     fn invalidate(&self, repo_id: i64) {
         self.heads.lock().unwrap().remove(&repo_id);
     }
@@ -839,4 +903,122 @@ fn parse_offset(off: &str) -> Option<i64> {
     let hh: i64 = h.parse().ok()?;
     let mm: i64 = m.parse().ok()?;
     Some(hh * 3600 + mm * 60)
+}
+
+/// The App the relay runs as. Set at startup, or later by first-run setup without a
+/// restart. Until then every repo call answers `NoAccess` (setup incomplete).
+#[derive(Default)]
+pub struct GitHubSlot(RwLock<Option<Arc<GitHub>>>);
+
+impl GitHubSlot {
+    pub fn new(gh: Option<GitHub>) -> Self {
+        GitHubSlot(RwLock::new(gh.map(Arc::new)))
+    }
+
+    pub fn get(&self) -> Option<Arc<GitHub>> {
+        self.0.read().unwrap().clone()
+    }
+
+    pub fn set(&self, gh: GitHub) {
+        *self.0.write().unwrap() = Some(Arc::new(gh));
+    }
+
+    fn need(&self) -> RepoResult<Arc<GitHub>> {
+        self.get().ok_or(RepoError::NoAccess)
+    }
+}
+
+#[async_trait]
+impl RepoBackend for GitHubSlot {
+    async fn head(&self, r: &RepoRef, fresh: bool) -> RepoResult<String> {
+        self.need()?.head(r, fresh).await
+    }
+    async fn read_file(&self, r: &RepoRef, sha: &str, path: &str) -> RepoResult<Option<FileBlob>> {
+        self.need()?.read_file(r, sha, path).await
+    }
+    async fn list_dir(&self, r: &RepoRef, sha: &str, path: &str) -> RepoResult<Option<Vec<Entry>>> {
+        self.need()?.list_dir(r, sha, path).await
+    }
+    async fn list_all(&self, r: &RepoRef, sha: &str) -> RepoResult<Vec<Entry>> {
+        self.need()?.list_all(r, sha).await
+    }
+    async fn compare(&self, r: &RepoRef, base: &str, head: &str) -> RepoResult<Compare> {
+        self.need()?.compare(r, base, head).await
+    }
+    async fn history(
+        &self,
+        r: &RepoRef,
+        head: &str,
+        limit: usize,
+    ) -> RepoResult<(Vec<CommitDetail>, bool)> {
+        self.need()?.history(r, head, limit).await
+    }
+    async fn commit(
+        &self,
+        r: &RepoRef,
+        expected_head: &str,
+        changes: &[Change],
+        author: &Author,
+        message: &str,
+    ) -> RepoResult<CommitOutcome> {
+        self.need()?
+            .commit(r, expected_head, changes, author, message)
+            .await
+    }
+    async fn stage_blob(&self, r: &RepoRef, bytes: &[u8]) -> RepoResult<String> {
+        self.need()?.stage_blob(r, bytes).await
+    }
+    async fn read_blob(&self, r: &RepoRef, blob_sha: &str) -> RepoResult<Option<Vec<u8>>> {
+        self.need()?.read_blob(r, blob_sha).await
+    }
+    async fn initialize(
+        &self,
+        r: &RepoRef,
+        first: &Change,
+        author: &Author,
+        message: &str,
+    ) -> RepoResult<bool> {
+        self.need()?.initialize(r, first, author, message).await
+    }
+    fn invalidate(&self, repo_id: i64) {
+        if let Some(gh) = self.get() {
+            gh.invalidate(repo_id);
+        }
+    }
+    fn last_ok(&self) -> i64 {
+        self.get().map(|gh| gh.last_ok()).unwrap_or(0)
+    }
+}
+
+/// Finishes GitHub's App manifest flow: trades the one-time `code` for the new App's
+/// credentials. Returns them with the login of the account that owns the App.
+pub async fn convert_manifest(
+    api_url: &str,
+    code: &str,
+) -> Result<(AppCredentials, String), String> {
+    if code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err("bad manifest code".into());
+    }
+    let resp = reqwest::Client::builder()
+        .user_agent("pas-relay")
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?
+        .post(format!(
+            "{}/app-manifests/{code}/conversions",
+            api_url.trim_end_matches('/')
+        ))
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("GitHub answered HTTP {status}: {}", v["message"]));
+    }
+    let owner = v["owner"]["login"].as_str().unwrap_or("").to_owned();
+    let creds: AppCredentials = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    Ok((creds, owner))
 }

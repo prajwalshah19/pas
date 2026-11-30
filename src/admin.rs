@@ -44,7 +44,10 @@ pub async fn home(State(st): State<Shared>, jar: CookieJar) -> ApiResult<Respons
         });
         return Ok(Html(page.into_string()).into_response());
     }
-    Ok(Html(views::landing(st.github.is_some(), st.cfg.dev_login).into_string()).into_response())
+    if st.needs_app_setup() {
+        return Ok(Html(views::first_run().into_string()).into_response());
+    }
+    Ok(Html(views::landing(st.github().is_some(), st.cfg.dev_login).into_string()).into_response())
 }
 
 // ---- GitHub sign-in ----
@@ -56,7 +59,7 @@ fn callback_url(st: &Shared) -> String {
 /// State cookie: `<nonce>.<installation_id or empty>`. The installation id is re-verified
 /// against GitHub after sign-in, so tampering with it gains nothing.
 fn start_oauth(st: &Shared, jar: CookieJar, installation: Option<i64>) -> ApiResult<Response> {
-    let gh = st.github.as_ref().ok_or(ApiError::NotFound)?;
+    let gh = st.github().ok_or(ApiError::NotFound)?;
     let nonce = crate::crypto::random_token(16);
     let value = format!(
         "{nonce}.{}",
@@ -95,7 +98,7 @@ pub async fn github_callback(
     jar: CookieJar,
     Query(q): Query<CallbackQuery>,
 ) -> ApiResult<Response> {
-    let gh = st.github.clone().ok_or(ApiError::NotFound)?;
+    let gh = st.github().ok_or(ApiError::NotFound)?;
     let cookie = jar
         .get(OAUTH_COOKIE)
         .map(|c| c.value().to_owned())
@@ -174,10 +177,16 @@ pub async fn github_callback(
             repo_id: repo.id,
             full_name: repo.full_name.clone(),
         };
-        if let Err(e) = personalize_readme(&st, &r, &org.admin_name, &org.slug).await {
+        note = format!("Connected {}.", repo.full_name);
+        if let Err(e) = seed_template(&st, &r, &org.admin_name, &org.slug).await {
+            tracing::warn!(error = %e, repo = %repo.full_name, "could not add the PAS template");
+            note = format!(
+                "Connected {}, but PAS couldn't add its starter files ({e}). Check the repo has a main branch, then use Setup → Update README.",
+                repo.full_name
+            );
+        } else if let Err(e) = personalize_readme(&st, &r, &org.admin_name, &org.slug).await {
             tracing::warn!(error = %e, "could not personalize README");
         }
-        note = format!("Connected {}.", repo.full_name);
     }
 
     let s = st
@@ -190,6 +199,72 @@ pub async fn github_callback(
         st.cfg.secure_cookies(),
     ));
     Ok((jar, refresh_to("/", &note)).into_response())
+}
+
+/// A README shorter than this is a stub (GitHub's "# memory"), safe to replace.
+const STUB_README_BYTES: u64 = 200;
+
+/// Gives a newly connected repo the PAS starter files, so any repo works, empty or not:
+/// an empty repo gets its first commit; a repo without `AGENTS.md` gets the template files
+/// it lacks (and the PAS README in place of a stub). A repo that already has `AGENTS.md`
+/// is left alone.
+pub async fn seed_template(st: &Shared, r: &RepoRef, owner: &str, slug: &str) -> ApiResult<()> {
+    let files = crate::template::rendered(owner, slug, &st.cfg.base_url);
+    let author = Author {
+        name: "pas".into(),
+        email: format!("pas@agents.{}", st.cfg.host()),
+    };
+    let readme = files
+        .iter()
+        .find(|(p, _)| p == "README.md")
+        .map(|(_, c)| c.clone())
+        .unwrap_or_default();
+    st.backend
+        .initialize(
+            r,
+            &Change {
+                path: "README.md".into(),
+                content: Some(readme.into_bytes()),
+            },
+            &author,
+            "pas: start memory from the PAS template",
+        )
+        .await?;
+    for _ in 0..3 {
+        let head = st.backend.head(r, true).await?;
+        let existing = st.backend.list_all(r, &head).await?;
+        if existing.iter().any(|e| e.path == "AGENTS.md") {
+            return Ok(());
+        }
+        let changes: Vec<Change> = files
+            .iter()
+            .filter(|(p, _)| match existing.iter().find(|e| &e.path == p) {
+                None => true,
+                Some(e) => p == "README.md" && e.size < STUB_README_BYTES,
+            })
+            .map(|(p, c)| Change {
+                path: p.clone(),
+                content: Some(c.clone().into_bytes()),
+            })
+            .collect();
+        if changes.is_empty() {
+            return Ok(());
+        }
+        if let CommitOutcome::Committed(_) = st
+            .backend
+            .commit(
+                r,
+                &head,
+                &changes,
+                &author,
+                "pas: add the PAS template files",
+            )
+            .await?
+        {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 /// Fill in `{{OWNER_NAME}}` / `{{ORG_SLUG}}` in the template README after setup.
@@ -321,17 +396,24 @@ pub async fn dev_login(State(st): State<Shared>, jar: CookieJar) -> ApiResult<Re
 }
 
 pub async fn setup(State(st): State<Shared>, Admin(p): Admin) -> ApiResult<Html<String>> {
-    let (template_url, install_url) = match &st.github {
+    let (template_url, install_url) = match st.github() {
         Some(gh) => {
             let cfg = gh.config();
-            let (owner, name) = cfg.template_repo.split_once('/').unwrap_or(("", ""));
-            (
-                Some(format!(
-                    "{}/new?template_owner={owner}&template_name={name}&owner={}&name=memory&visibility=private",
-                    cfg.web_url, p.org.admin_gh_login
-                )),
-                Some(gh.install_url()),
-            )
+            let login = urlencoding::encode(&p.org.admin_gh_login);
+            let url = match cfg.template_repo.split_once('/') {
+                Some((owner, name)) => format!(
+                    "{}/new?template_owner={}&template_name={}&owner={login}&name=memory&visibility=private",
+                    cfg.web_url,
+                    urlencoding::encode(owner),
+                    urlencoding::encode(name)
+                ),
+                // No template repo: an empty private repo, which PAS fills on connect.
+                None => format!(
+                    "{}/new?owner={login}&name=memory&visibility=private",
+                    cfg.web_url
+                ),
+            };
+            (Some(url), Some(gh.install_url()))
         }
         None => (None, None),
     };
@@ -344,6 +426,158 @@ pub async fn setup(State(st): State<Shared>, Admin(p): Admin) -> ApiResult<Html<
         })
         .into_string(),
     ))
+}
+
+// ---- first run: create this instance's GitHub App ----
+
+const APP_SETUP_COOKIE: &str = "pas_app_setup";
+const APP_SETUP_PATH: &str = "/setup/github-app";
+
+#[derive(Deserialize)]
+pub struct AppSetupQuery {
+    /// Create the App under this GitHub organization instead of the signed-in user.
+    org: Option<String>,
+}
+
+/// GitHub's App manifest for this instance: the same settings a hand-registered App needs.
+pub fn app_manifest(cfg: &crate::config::Config) -> serde_json::Value {
+    let base = &cfg.base_url;
+    let host = cfg.host();
+    // GitHub App names are global and at most 34 characters; the owner can edit it on GitHub.
+    let name: String = format!("PAS {host}").chars().take(34).collect();
+    serde_json::json!({
+        "name": name,
+        "url": base,
+        "description": "PAS: a memory you own, shared with your personal agents.",
+        "hook_attributes": { "url": format!("{base}/webhooks/github"), "active": true },
+        "redirect_url": format!("{base}{APP_SETUP_PATH}/callback"),
+        "callback_urls": [format!("{base}/auth/github/callback")],
+        "setup_url": format!("{base}/setup/installed"),
+        "setup_on_update": true,
+        "request_oauth_on_install": false,
+        "public": false,
+        "default_permissions": { "contents": "write", "metadata": "read" },
+        "default_events": ["push"],
+    })
+}
+
+fn app_setup_cookie(value: String, secure: bool) -> axum_extra::extract::cookie::Cookie<'static> {
+    axum_extra::extract::cookie::Cookie::build((APP_SETUP_COOKIE, value))
+        .http_only(true)
+        .secure(secure)
+        .same_site(axum_extra::extract::cookie::SameSite::Lax)
+        .path(APP_SETUP_PATH)
+        .max_age(time::Duration::seconds(1800))
+        .build()
+}
+
+/// `GET /setup/github-app`: on an instance without an App, a button that sends GitHub this
+/// instance's App manifest. Only works while no App is configured, and only once
+/// `PAS_ALLOWED_USERS` names who may own it.
+pub async fn app_setup_page(
+    State(st): State<Shared>,
+    jar: CookieJar,
+    Query(q): Query<AppSetupQuery>,
+) -> ApiResult<Response> {
+    if !st.needs_app_setup() {
+        return Ok(see_other("/"));
+    }
+    if !st.cfg.allowed.is_list() {
+        return Ok(Html(views::app_setup_blocked(&st.cfg.base_url).into_string()).into_response());
+    }
+    let org = q.org.map(|o| o.trim().to_owned()).filter(|o| !o.is_empty());
+    if let Some(o) = &org
+        && !o.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err(ApiError::BadRequest(
+            "that isn't a GitHub organization name".into(),
+        ));
+    }
+    let nonce = crate::crypto::random_token(16);
+    let web = st.cfg.github_web_url.trim_end_matches('/');
+    let action = match &org {
+        Some(o) => format!("{web}/organizations/{o}/settings/apps/new?state={nonce}"),
+        None => format!("{web}/settings/apps/new?state={nonce}"),
+    };
+    let manifest = app_manifest(&st.cfg).to_string();
+    let jar = jar.add(app_setup_cookie(nonce, st.cfg.secure_cookies()));
+    // The form posts to GitHub, so this page alone widens form-action to it.
+    let csp = format!(
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {web}; frame-ancestors 'none'; base-uri 'none'"
+    );
+    Ok((
+        jar,
+        [(axum::http::header::CONTENT_SECURITY_POLICY, csp)],
+        Html(views::app_setup(&action, &manifest, org.as_deref()).into_string()),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+pub struct AppSetupCallback {
+    code: Option<String>,
+    state: Option<String>,
+}
+
+/// `GET /setup/github-app/callback`: GitHub created the App. Trade the code for its
+/// credentials, check who owns it, save them to the data dir (owner-only file), and start
+/// using the App without a restart.
+pub async fn app_setup_callback(
+    State(st): State<Shared>,
+    jar: CookieJar,
+    Query(q): Query<AppSetupCallback>,
+) -> ApiResult<Response> {
+    let slot = st.github_slot.clone().ok_or(ApiError::NotFound)?;
+    if slot.get().is_some() {
+        return Ok(see_other("/"));
+    }
+    if !st.cfg.allowed.is_list() {
+        return Err(ApiError::Forbidden(
+            "set PAS_ALLOWED_USERS before creating the App".into(),
+        ));
+    }
+    let nonce = jar
+        .get(APP_SETUP_COOKIE)
+        .map(|c| c.value().to_owned())
+        .unwrap_or_default();
+    let (Some(code), Some(state)) = (q.code, q.state) else {
+        return Err(ApiError::BadRequest("missing code or state".into()));
+    };
+    if nonce.is_empty() || !crate::crypto::ct_eq(nonce.as_bytes(), state.as_bytes()) {
+        return Err(ApiError::Forbidden(
+            "setup state didn't match; start again at /setup/github-app".into(),
+        ));
+    }
+    let jar = jar.remove(removal(APP_SETUP_COOKIE, APP_SETUP_PATH));
+    let (creds, owner) = crate::repo::github::convert_manifest(&st.cfg.github_api_url, &code)
+        .await
+        .map_err(ApiError::Forbidden)?;
+    if !st.cfg.allowed.permits(&owner) {
+        tracing::warn!(%owner, slug = %creds.slug, "refused a GitHub App owned outside PAS_ALLOWED_USERS");
+        return Err(ApiError::Forbidden(format!(
+            "the new App belongs to {owner}, who isn't in PAS_ALLOWED_USERS. Delete it on GitHub ({}/settings/apps/{}), then start again.",
+            st.cfg.github_web_url, creds.slug
+        )));
+    }
+    let gh = crate::repo::github::GitHub::new(st.cfg.github_from_credentials(&creds))
+        .map_err(ApiError::internal)?;
+    let path = crate::config::app_credentials_path(&st.cfg.data_dir);
+    let json = serde_json::to_vec(&creds).map_err(ApiError::internal)?;
+    if let Err(e) = crate::config::write_private(&path, &json) {
+        tracing::error!(error = %e, path = %path.display(), slug = %creds.slug, "could not save the new App's credentials");
+        return Err(ApiError::Forbidden(format!(
+            "GitHub created the App {}, but PAS couldn't save its credentials in its data directory. Make the data directory writable, delete the App on GitHub ({}/settings/apps/{}), and start again.",
+            creds.slug, st.cfg.github_web_url, creds.slug
+        )));
+    }
+    slot.set(gh);
+    tracing::info!(%owner, slug = %creds.slug, path = %path.display(), "GitHub App created and saved");
+    let app_url = format!("{}/apps/{}", st.cfg.github_web_url, creds.slug);
+    Ok((
+        jar,
+        Html(views::app_created(&creds.slug, &app_url).into_string()),
+    )
+        .into_response())
 }
 
 // ---- agents ----

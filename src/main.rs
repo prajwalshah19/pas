@@ -1,6 +1,6 @@
 use pas::config::{BackendKind, Config};
 use pas::repo::RepoBackend;
-use pas::repo::github::GitHub;
+use pas::repo::github::{GitHub, GitHubSlot};
 use pas::repo::memory::MemoryBackend;
 use pas::state::AppState;
 use pas::store::Store;
@@ -22,6 +22,14 @@ async fn main() {
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
 
+    // Hosts that mount volumes owned by root (Fly, Railway, Render) start PAS as root; it
+    // hands the data dir to the unprivileged user and drops to it before anything else.
+    #[cfg(unix)]
+    if let Err(e) = drop_root() {
+        eprintln!("privilege drop: {e}");
+        std::process::exit(2);
+    }
+
     let cfg = Config::from_env().unwrap_or_else(|e| {
         eprintln!("config error: {e}");
         std::process::exit(2);
@@ -33,18 +41,30 @@ async fn main() {
 
     type Backends = (
         Arc<dyn RepoBackend>,
-        Option<Arc<GitHub>>,
+        Option<Arc<GitHubSlot>>,
         Option<Arc<MemoryBackend>>,
     );
     let (backend, github, memory): Backends = match cfg.backend {
         BackendKind::GitHub => {
-            let gh = Arc::new(
-                GitHub::new(cfg.github.clone().expect("github config")).unwrap_or_else(|e| {
+            let gh = cfg.github.clone().map(|c| {
+                GitHub::new(c).unwrap_or_else(|e| {
                     eprintln!("github error: {e}");
                     std::process::exit(2);
-                }),
-            );
-            (gh.clone(), Some(gh), None)
+                })
+            });
+            if gh.is_none() {
+                tracing::warn!(
+                    url = %format!("{}/setup/github-app", cfg.base_url),
+                    "no GitHub App configured yet: open this URL to create one"
+                );
+            }
+            if cfg.allowed == pas::config::Allowed::Anyone {
+                tracing::warn!(
+                    "PAS_ALLOWED_USERS is unset: any GitHub user can sign in and create an org here"
+                );
+            }
+            let slot = Arc::new(GitHubSlot::new(gh));
+            (slot.clone(), Some(slot), None)
         }
         BackendKind::Memory => {
             tracing::warn!("PAS_BACKEND=memory: files live in memory and are lost on restart");
@@ -121,10 +141,8 @@ async fn shutdown() {
 
 async fn healthcheck() -> bool {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let port = std::env::var("PAS_BIND")
-        .ok()
-        .and_then(|b| b.rsplit(':').next().map(str::to_owned))
-        .unwrap_or_else(|| "8080".into());
+    let bind = pas::config::bind_from_env();
+    let port = bind.rsplit(':').next().unwrap_or("8080");
     let fut = async {
         let mut s = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
             .await
@@ -142,4 +160,71 @@ async fn healthcheck() -> bool {
         .ok()
         .flatten()
         .unwrap_or(false)
+}
+
+/// The image's unprivileged user (distroless `nonroot`).
+#[cfg(unix)]
+const RUN_UID: u32 = 65532;
+
+/// When started as root: create the data dir, give it and the files PAS keeps there to
+/// `RUN_UID`, then drop to that user for good. Fails closed: PAS never serves as root.
+#[cfg(unix)]
+fn drop_root() -> Result<(), String> {
+    // SAFETY: plain libc calls without pointers, before any other thread exists.
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
+    let get = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(d) = get("PAS_DATA_DIR") {
+        dirs.push(d.into());
+    }
+    if let Some(db) = get("PAS_DB_PATH")
+        && let Some(parent) = std::path::Path::new(&db).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        dirs.push(parent.to_path_buf());
+    }
+    if let Some(d) = get("PAS_BACKUP_DIR") {
+        dirs.push(d.into());
+    }
+    for dir in &dirs {
+        std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        chown_tree(dir, 2)?;
+    }
+    // SAFETY: as above. Order matters: groups and gid before uid.
+    unsafe {
+        if libc::setgroups(0, std::ptr::null()) != 0
+            || libc::setgid(RUN_UID as libc::gid_t) != 0
+            || libc::setuid(RUN_UID as libc::uid_t) != 0
+        {
+            return Err(format!(
+                "could not switch to uid {RUN_UID} ({}); run the container as {RUN_UID} or give it CAP_SETUID and CAP_SETGID",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if libc::setuid(0) == 0 {
+            return Err("still able to regain root after dropping privileges".into());
+        }
+    }
+    Ok(())
+}
+
+/// `chown RUN_UID:RUN_UID` on `path` and what's under it, `depth` levels down.
+#[cfg(unix)]
+fn chown_tree(path: &std::path::Path, depth: u32) -> Result<(), String> {
+    std::os::unix::fs::chown(path, Some(RUN_UID), Some(RUN_UID))
+        .map_err(|e| format!("chown {}: {e}", path.display()))?;
+    if depth > 0
+        && path.is_dir()
+        && let Ok(entries) = std::fs::read_dir(path)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_symlink() {
+                chown_tree(&p, depth - 1)?;
+            }
+        }
+    }
+    Ok(())
 }
