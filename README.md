@@ -50,13 +50,16 @@ create it at `/setup/github-app` on first run, or register one by hand and set `
 src/
   main.rs       config, backend, server, background purge + backups
   lib.rs        router
-  auth.rs       who is calling: API key, device token, agent session, admin session
-  fs.rs         ls / cat / write / rm / mv, If-Match + compare-and-swap retry loop
-  changes.rs    /changes (status, diff, json)
-  login.rs      agent login, device codes
-  admin.rs      GitHub sign-in, first-run App setup, repo setup, agents, L0 bundle/paste, audit
+  auth.rs       who is calling: API key, agent session, admin session
+  policy.rs     owner-only root instructions, canonical layout, frontmatter fill, peer quorum
+  fs.rs         ls / cat / write / rm / mv, /batch, If-Match + compare-and-swap retry loop
+  changes.rs    /changes (status, diff, json) + per-agent pending_reviews signaling
+  review.rs     staged blob peer-consensus review queue and voting
+  undo.rs       per-agent selective undo with conflict skipping
+  login.rs      agent login
+  admin.rs      GitHub sign-in, first-run App setup, repo setup, agents, audit
   repo/         RepoBackend trait; github.rs (GitHub App, Git Data API); memory.rs (dev/tests)
-  store.rs      SQLite (identity only)
-  views.rs      server-rendered pages, no JavaScript
+  store.rs      SQLite (identity, reviews, commit attribution, audit)
+  views.rs      server-rendered pages, minimal CSS
 template/       files every new memory repo starts with
 ```
