@@ -16,6 +16,8 @@ fn gh(server: &MockServer) -> GitHub {
         client_id: "cid".into(),
         client_secret: "csecret".into(),
         webhook_secret: "whsec".into(),
+        oauth_client_id: None,
+        oauth_client_secret: None,
         api_url: server.uri(),
         web_url: server.uri(),
         template_repo: "o/template".into(),
@@ -28,6 +30,7 @@ fn repo() -> RepoRef {
         installation_id: 7,
         repo_id: 99,
         full_name: "o/memory".into(),
+        oauth_token: None,
     }
 }
 

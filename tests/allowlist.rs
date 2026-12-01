@@ -24,6 +24,8 @@ async fn instance(server: &MockServer, allowed: Allowed) -> Shared {
         client_id: "cid".into(),
         client_secret: "csecret".into(),
         webhook_secret: "whsec".into(),
+        oauth_client_id: None,
+        oauth_client_secret: None,
         api_url: server.uri(),
         web_url: server.uri(),
         template_repo: "o/template".into(),

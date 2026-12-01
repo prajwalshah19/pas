@@ -7,11 +7,28 @@ pub mod memory;
 use async_trait::async_trait;
 
 /// Which repo an org's memory is in.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RepoRef {
     pub installation_id: i64,
     pub repo_id: i64,
     pub full_name: String,
+    /// Decrypted GitHub OAuth user token when connected via 1-click OAuth App (`scope=repo`).
+    /// `None` uses the GitHub App installation token instead.
+    pub oauth_token: Option<String>,
+}
+
+impl std::fmt::Debug for RepoRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RepoRef")
+            .field("installation_id", &self.installation_id)
+            .field("repo_id", &self.repo_id)
+            .field("full_name", &self.full_name)
+            .field(
+                "oauth_token",
+                &self.oauth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// A file's bytes, stored and returned untouched. PAS never opens, parses, renders, or

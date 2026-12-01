@@ -74,6 +74,7 @@ async fn first_run_points_at_app_setup() {
         installation_id: 1,
         repo_id: 1,
         full_name: "o/m".into(),
+        oauth_token: None,
     };
     assert!(st.backend.head(&r, true).await.is_err());
 }
@@ -147,6 +148,7 @@ async fn connected_repo_gets_template_files() {
         installation_id: 0,
         repo_id: 5,
         full_name: "alice/memory".into(),
+        oauth_token: None,
     };
     pas::admin::seed_template(&st, &r, "Alice", "alice")
         .await
@@ -180,4 +182,144 @@ async fn connected_repo_gets_template_files() {
         .await
         .unwrap();
     assert_eq!(mem.head(&r, true).await.unwrap(), head);
+}
+
+#[tokio::test]
+async fn one_click_oauth_creates_and_seeds_private_repo() {
+    use pas::config::GitHubConfig;
+    use pas::repo::github::GitHub;
+    use serde_json::json;
+    use wiremock::matchers::{body_partial_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    // 1. OAuth token exchange
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "gho_user_token_123",
+            "scope": "repo",
+            "token_type": "bearer"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 2. /user
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .and(header("authorization", "Bearer gho_user_token_123"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 9001,
+            "login": "newuser",
+            "name": "New User"
+        })))
+        .mount(&server)
+        .await;
+    // 3. Check existing pas-memory -> 404 -> create private pas-memory
+    Mock::given(method("GET"))
+        .and(path("/repos/newuser/pas-memory"))
+        .and(header("authorization", "Bearer gho_user_token_123"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/user/repos"))
+        .and(header("authorization", "Bearer gho_user_token_123"))
+        .and(body_partial_json(json!({
+            "name": "pas-memory",
+            "private": true
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": 777,
+            "full_name": "newuser/pas-memory"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let gh_cfg = GitHubConfig {
+        app_id: String::new(),
+        app_slug: String::new(),
+        private_key_pem: String::new(),
+        client_id: String::new(),
+        client_secret: String::new(),
+        webhook_secret: String::new(),
+        oauth_client_id: Some("Ov23testclient".into()),
+        oauth_client_secret: Some("oauth_secret".into()),
+        api_url: server.uri(),
+        web_url: server.uri(),
+        template_repo: String::new(),
+    };
+    let mut cfg = config(BackendKind::GitHub, Allowed::Open);
+    cfg.github = Some(gh_cfg.clone());
+    let store = Store::connect(&cfg.db_url).await.unwrap();
+    let mem = Arc::new(MemoryBackend::new());
+    mem.seed(777, &[("README.md", "# pas-memory\n")]);
+    let gh = GitHub::new(gh_cfg).unwrap();
+    let slot = Arc::new(GitHubSlot::new(Some(gh)));
+    let st = AppState::new(cfg, store, mem.clone(), Some(slot));
+
+    // Step 1: /auth/github redirects with scope=repo and sets OAuth state cookie.
+    let resp = pas::router(st.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/auth/github")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let loc = resp.headers().get("location").unwrap().to_str().unwrap();
+    assert!(
+        loc.contains("client_id=Ov23testclient") && loc.contains("scope=repo"),
+        "{loc}"
+    );
+    let cookie = resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let state = loc
+        .split("state=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+
+    // Step 2: callback auto-creates private repo, seeds template, stores encrypted token.
+    let cb = pas::router(st.clone())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/auth/github/callback?code=ok&state={state}"))
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb.status(), StatusCode::OK);
+    let body =
+        String::from_utf8_lossy(&cb.into_body().collect().await.unwrap().to_bytes()).into_owned();
+    assert!(body.contains("Connected newuser/pas-memory"), "{body}");
+
+    // Org is connected, token decrypts cleanly, and starter files were seeded!
+    let org = st.store.org_by_admin(9001).await.unwrap().unwrap();
+    assert_eq!(org.repo_full_name.as_deref(), Some("newuser/pas-memory"));
+    let repo_ref = org.repo_with_key(&st.cfg.secret_key).unwrap();
+    assert_eq!(repo_ref.oauth_token.as_deref(), Some("gho_user_token_123"));
+    let head = mem.head(&repo_ref, true).await.unwrap();
+    assert!(
+        mem.read_file(&repo_ref, &head, "AGENTS.md")
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
