@@ -315,7 +315,7 @@ pub async fn detail(
     let csrf = p.csrf.clone().unwrap_or_default();
     let now = crate::now();
 
-    let current_repo = p.org.repo();
+    let current_repo = p.repo().ok();
     let (previews, mut warnings, repo_matches) =
         build_previews(&st, current_repo.as_ref(), &rev, &items).await;
 
@@ -511,7 +511,7 @@ pub async fn peer_pending(
         .store
         .pending_reviews_for_peer(&p.org.id, caller_id)
         .await?;
-    let current_repo = p.org.repo();
+    let current_repo = p.repo().ok();
     let now = crate::now();
 
     let mut out = Vec::with_capacity(rows.len());
@@ -588,7 +588,7 @@ pub async fn peer_detail(
     let items = st.store.review_items(&rev.id).await?;
     let votes = st.store.review_votes(&rev.id).await?;
     let already_voted = votes.iter().any(|v| v.agent_id == *caller_id);
-    let current_repo = p.org.repo();
+    let current_repo = p.repo().ok();
     let (previews, warnings, _) = build_previews(&st, current_repo.as_ref(), &rev, &items).await;
     let now = crate::now();
 

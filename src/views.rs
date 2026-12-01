@@ -364,12 +364,14 @@ pub fn setup(v: SetupView) -> Markup {
         Some(admin_nav()),
         html! {
             h1 { "Set up your memory" }
-            ol {
-                li { "Create a private repo for your memory (or use one you have): "
-                     @match &v.template_url { Some(u) => a href=(u) { "create repo" }, None => "(GitHub not configured)" } }
-                li { "Install the PAS GitHub App on " strong { "only that repo" } ": "
-                     @match &v.install_url { Some(u) => a href=(u) { "install" }, None => "(GitHub not configured)" } }
-                li { "GitHub sends you back here and PAS connects the repo. An empty repo, or one without " code { "AGENTS.md" } ", gets the PAS starter files in one commit by " code { "pas" } "." }
+            @if v.template_url.is_some() || v.install_url.is_some() {
+                ol {
+                    li { "Create a private repo for your memory (or use one you have): "
+                         @match &v.template_url { Some(u) => a href=(u) target="_blank" rel="noopener noreferrer" { "create repo" }, None => "(GitHub not configured)" } }
+                    li { "Install the PAS GitHub App on " strong { "only that repo" } ": "
+                         @match &v.install_url { Some(u) => a href=(u) { "install" }, None => "(GitHub not configured)" } }
+                    li { "GitHub sends you back here and PAS connects the repo. An empty repo, or one without " code { "AGENTS.md" } ", gets the PAS starter files in one commit by " code { "pas" } "." }
+                }
             }
             @match &v.org.repo_full_name {
                 Some(r) => p class="ok" { "Connected: " code { (r) } },

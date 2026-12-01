@@ -30,6 +30,7 @@ pub enum Who {
 #[derive(Debug, Clone)]
 pub struct Principal {
     pub org: Org,
+    pub repo_ref: Option<RepoRef>,
     pub who: Who,
     /// Set when authenticated by cookie: state-changing requests must echo it.
     pub csrf: Option<String>,
@@ -67,7 +68,7 @@ impl Principal {
     }
 
     pub fn repo(&self) -> Result<RepoRef, ApiError> {
-        self.org.repo().ok_or(ApiError::SetupIncomplete)
+        self.repo_ref.clone().ok_or(ApiError::SetupIncomplete)
     }
 
     /// For cookie-authenticated, state-changing requests: the CSRF token must match.
@@ -149,8 +150,10 @@ async fn session_principal(
                 .org(&s.subject_id)
                 .await?
                 .ok_or(ApiError::Unauthorized)?;
+            let repo_ref = org.repo_with_key(&st.cfg.secret_key);
             Ok(Principal {
                 org,
+                repo_ref,
                 who: Who::Owner,
                 csrf,
             })
@@ -179,8 +182,10 @@ async fn agent_principal(
         .org(&agent.org_id)
         .await?
         .ok_or(ApiError::Unauthorized)?;
+    let repo_ref = org.repo_with_key(&st.cfg.secret_key);
     Ok(Principal {
         org,
+        repo_ref,
         who: Who::Agent {
             id: agent.id,
             name: agent.name,

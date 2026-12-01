@@ -135,6 +135,6 @@ pub async fn whoami(p: Principal) -> Json<serde_json::Value> {
         "org": p.org.slug,
         "who": p.actor(),
         "scope": "full",
-        "setup_complete": p.org.repo().is_some(),
+        "setup_complete": p.repo_ref.is_some(),
     }))
 }

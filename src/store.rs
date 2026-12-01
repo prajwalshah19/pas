@@ -22,6 +22,7 @@ pub struct Org {
     pub installation_id: Option<i64>,
     pub repo_id: Option<i64>,
     pub repo_full_name: Option<String>,
+    pub oauth_token: Option<Vec<u8>>,
     pub created_at: i64,
 }
 
@@ -31,6 +32,30 @@ impl Org {
             installation_id: self.installation_id?,
             repo_id: self.repo_id?,
             full_name: self.repo_full_name.clone()?,
+            oauth_token: None,
+        })
+    }
+
+    /// Resolves the connected repo, decrypting the stored OAuth user token when present.
+    pub fn repo_with_key(&self, secret_key: &[u8; 32]) -> Option<RepoRef> {
+        let repo_id = self.repo_id?;
+        let full_name = self.repo_full_name.clone()?;
+        if let Some(enc) = &self.oauth_token
+            && let Some(bytes) = crate::crypto::decrypt(secret_key, enc)
+            && let Ok(tok) = String::from_utf8(bytes)
+        {
+            return Some(RepoRef {
+                installation_id: self.installation_id.unwrap_or(0),
+                repo_id,
+                full_name,
+                oauth_token: Some(tok),
+            });
+        }
+        Some(RepoRef {
+            installation_id: self.installation_id?,
+            repo_id,
+            full_name,
+            oauth_token: None,
         })
     }
 }
@@ -296,6 +321,34 @@ impl Store {
         .bind(org_id)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    pub async fn set_oauth_repo(
+        &self,
+        org_id: &str,
+        repo_id: i64,
+        full_name: &str,
+        oauth_token: &[u8],
+    ) -> sqlx::Result<()> {
+        sqlx::query(
+            "update orgs set repo_id = ?, repo_full_name = ?, oauth_token = ? where id = ?",
+        )
+        .bind(repo_id)
+        .bind(full_name)
+        .bind(oauth_token)
+        .bind(org_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_oauth_token(&self, org_id: &str, oauth_token: &[u8]) -> sqlx::Result<()> {
+        sqlx::query("update orgs set oauth_token = ? where id = ?")
+            .bind(oauth_token)
+            .bind(org_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

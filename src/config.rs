@@ -23,11 +23,26 @@ pub struct GitHubConfig {
     pub client_id: String,
     pub client_secret: String,
     pub webhook_secret: String,
+    /// Classic GitHub OAuth App (`scope=repo`) for true 1-click sign-in + auto-creating the
+    /// user's private `pas-memory` repo. When set, sign-in uses this OAuth App while any
+    /// existing GitHub App installation tokens continue to work alongside it.
+    pub oauth_client_id: Option<String>,
+    pub oauth_client_secret: Option<String>,
     pub api_url: String,
     pub web_url: String,
     /// `owner/name` of a template repo for the "create repo" link. Empty: link to a new
     /// empty private repo instead; PAS seeds it from the embedded template on connect.
     pub template_repo: String,
+}
+
+impl GitHubConfig {
+    pub fn is_oauth_one_click(&self) -> bool {
+        self.oauth_client_id.is_some() && self.oauth_client_secret.is_some()
+    }
+
+    pub fn has_app(&self) -> bool {
+        !self.app_id.is_empty() && !self.private_key_pem.is_empty()
+    }
 }
 
 /// A GitHub App's credentials as saved by the first-run setup (the fields of GitHub's
@@ -195,6 +210,8 @@ impl Config {
             client_id: c.client_id.clone(),
             client_secret: c.client_secret.clone(),
             webhook_secret: c.webhook_secret.clone(),
+            oauth_client_id: None,
+            oauth_client_secret: None,
             api_url: self.github_api_url.clone(),
             web_url: self.github_web_url.clone(),
             template_repo: self.template_repo.clone(),
@@ -263,8 +280,16 @@ impl Config {
         }
 
         if backend == BackendKind::GitHub {
+            let oauth_client_id = get("GITHUB_OAUTH_CLIENT_ID");
+            let oauth_client_secret = get("GITHUB_OAUTH_CLIENT_SECRET");
+            if oauth_client_id.is_some() != oauth_client_secret.is_some() {
+                return Err(
+                    "GITHUB_OAUTH_CLIENT_ID and GITHUB_OAUTH_CLIENT_SECRET must both be set".into(),
+                );
+            }
+
             cfg.github = if get("GITHUB_APP_ID").is_some() {
-                // An App registered by hand: every credential comes from the environment.
+                // An App registered by hand (optionally paired with a classic OAuth App for 1-click setup).
                 let private_key_pem = match get("GITHUB_APP_PRIVATE_KEY_FILE") {
                     Some(path) => std::fs::read_to_string(&path)
                         .map_err(|e| format!("reading GITHUB_APP_PRIVATE_KEY_FILE {path}: {e}"))?,
@@ -277,6 +302,23 @@ impl Config {
                     client_id: need("GITHUB_CLIENT_ID")?,
                     client_secret: need("GITHUB_CLIENT_SECRET")?,
                     webhook_secret: need("GITHUB_WEBHOOK_SECRET")?,
+                    oauth_client_id,
+                    oauth_client_secret,
+                    api_url: cfg.github_api_url.clone(),
+                    web_url: cfg.github_web_url.clone(),
+                    template_repo: cfg.template_repo.clone(),
+                })
+            } else if oauth_client_id.is_some() {
+                // Pure 1-click OAuth App mode: no GitHub App or PEM key required.
+                Some(GitHubConfig {
+                    app_id: String::new(),
+                    app_slug: String::new(),
+                    private_key_pem: String::new(),
+                    client_id: String::new(),
+                    client_secret: String::new(),
+                    webhook_secret: get("GITHUB_WEBHOOK_SECRET").unwrap_or_default(),
+                    oauth_client_id,
+                    oauth_client_secret,
                     api_url: cfg.github_api_url.clone(),
                     web_url: cfg.github_web_url.clone(),
                     template_repo: cfg.template_repo.clone(),

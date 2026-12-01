@@ -31,7 +31,7 @@ pub async fn home(State(st): State<Shared>, jar: CookieJar) -> ApiResult<Respons
         let agents = st.store.agents(&org.id).await?;
         let recent = st.store.audit_rows(&org.id, None, None, 20).await?;
         let timed_out_reviews = st.store.timed_out_review_count(&org.id).await.unwrap_or(0);
-        let head = match org.repo() {
+        let head = match org.repo_with_key(&st.cfg.secret_key) {
             Some(r) => st.backend.head(&r, false).await.ok(),
             None => None,
         };
@@ -146,7 +146,39 @@ pub async fn github_callback(
     };
 
     let mut note = "Signed in.".to_owned();
-    if let Ok(installation_id) = inst.parse::<i64>() {
+    if gh.config().is_oauth_one_click() {
+        let enc_tok = crate::crypto::encrypt(&st.cfg.secret_key, token.as_bytes());
+        if org.repo_id.is_none() {
+            let repo = gh
+                .ensure_memory_repo(&token, &user.login)
+                .await
+                .map_err(ApiError::internal)?;
+            st.store
+                .set_oauth_repo(&org.id, repo.id, &repo.full_name, &enc_tok)
+                .await?;
+            st.store
+                .audit(&org.id, "owner", "setup", Some(&repo.full_name), 200, None)
+                .await;
+            let r = RepoRef {
+                installation_id: 0,
+                repo_id: repo.id,
+                full_name: repo.full_name.clone(),
+                oauth_token: Some(token.clone()),
+            };
+            note = format!("Connected {}.", repo.full_name);
+            if let Err(e) = seed_template(&st, &r, &org.admin_name, &org.slug).await {
+                tracing::warn!(error = %e, repo = %repo.full_name, "could not add the PAS template");
+                note = format!(
+                    "Connected {}, but PAS couldn't add its starter files ({e}).",
+                    repo.full_name
+                );
+            } else if let Err(e) = personalize_readme(&st, &r, &org.admin_name, &org.slug).await {
+                tracing::warn!(error = %e, "could not personalize README");
+            }
+        } else {
+            st.store.set_oauth_token(&org.id, &enc_tok).await?;
+        }
+    } else if let Ok(installation_id) = inst.parse::<i64>() {
         // The installation_id came through the browser: confirm this user can actually see it.
         let ids = gh
             .user_installation_ids(&token)
@@ -176,6 +208,7 @@ pub async fn github_callback(
             installation_id,
             repo_id: repo.id,
             full_name: repo.full_name.clone(),
+            oauth_token: None,
         };
         note = format!("Connected {}.", repo.full_name);
         if let Err(e) = seed_template(&st, &r, &org.admin_name, &org.slug).await {
@@ -397,7 +430,7 @@ pub async fn dev_login(State(st): State<Shared>, jar: CookieJar) -> ApiResult<Re
 
 pub async fn setup(State(st): State<Shared>, Admin(p): Admin) -> ApiResult<Html<String>> {
     let (template_url, install_url) = match st.github() {
-        Some(gh) => {
+        Some(gh) if gh.config().has_app() && !gh.config().is_oauth_one_click() => {
             let cfg = gh.config();
             let login = urlencoding::encode(&p.org.admin_gh_login);
             let url = match cfg.template_repo.split_once('/') {
@@ -415,7 +448,7 @@ pub async fn setup(State(st): State<Shared>, Admin(p): Admin) -> ApiResult<Html<
             };
             (Some(url), Some(gh.install_url()))
         }
-        None => (None, None),
+        _ => (None, None),
     };
     Ok(Html(
         views::setup(views::SetupView {

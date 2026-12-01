@@ -16,7 +16,7 @@ const TOKEN_TTL: i64 = 50 * 60;
 pub struct GitHub {
     cfg: GitHubConfig,
     http: reqwest::Client,
-    key: jsonwebtoken::EncodingKey,
+    key: Option<jsonwebtoken::EncodingKey>,
     /// (installation_id, repo_id) → (token, minted_at)
     tokens: Mutex<HashMap<(i64, i64), (String, i64)>>,
     /// repo_id → (etag, head sha)
@@ -43,8 +43,20 @@ fn other(e: impl std::fmt::Display) -> RepoError {
 
 impl GitHub {
     pub fn new(cfg: GitHubConfig) -> Result<Self, String> {
-        let key = jsonwebtoken::EncodingKey::from_rsa_pem(cfg.private_key_pem.as_bytes())
-            .map_err(|e| format!("GitHub App private key: {e}"))?;
+        let key = if cfg.private_key_pem.is_empty() {
+            if !cfg.is_oauth_one_click() {
+                return Err(
+                    "GitHub backend needs either a GitHub App private key or GITHUB_OAUTH_CLIENT_ID/SECRET"
+                        .into(),
+                );
+            }
+            None
+        } else {
+            Some(
+                jsonwebtoken::EncodingKey::from_rsa_pem(cfg.private_key_pem.as_bytes())
+                    .map_err(|e| format!("GitHub App private key: {e}"))?,
+            )
+        };
         let http = reqwest::Client::builder()
             .user_agent("pas-relay")
             .timeout(std::time::Duration::from_secs(60))
@@ -65,6 +77,7 @@ impl GitHub {
     }
 
     fn app_jwt(&self) -> RepoResult<String> {
+        let key = self.key.as_ref().ok_or(RepoError::NoAccess)?;
         #[derive(serde::Serialize)]
         struct Claims {
             iat: i64,
@@ -80,7 +93,7 @@ impl GitHub {
         jsonwebtoken::encode(
             &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
             &claims,
-            &self.key,
+            key,
         )
         .map_err(other)
     }
@@ -125,6 +138,9 @@ impl GitHub {
     }
 
     async fn installation_token(&self, r: &RepoRef) -> RepoResult<String> {
+        if let Some(tok) = &r.oauth_token {
+            return Ok(tok.clone());
+        }
         let key = (r.installation_id, r.repo_id);
         if let Some((tok, at)) = self.tokens.lock().unwrap().get(&key)
             && crate::now() - at < TOKEN_TTL
@@ -187,12 +203,17 @@ impl GitHub {
                 return Err(RepoError::RateLimited(s));
             }
             let status = resp.status();
-            if status == StatusCode::UNAUTHORIZED && attempt == 0 {
-                self.tokens
-                    .lock()
-                    .unwrap()
-                    .remove(&(r.installation_id, r.repo_id));
-                continue;
+            if status == StatusCode::UNAUTHORIZED {
+                if r.oauth_token.is_some() {
+                    return Err(RepoError::NoAccess);
+                }
+                if attempt == 0 {
+                    self.tokens
+                        .lock()
+                        .unwrap()
+                        .remove(&(r.installation_id, r.repo_id));
+                    continue;
+                }
             }
             if status == StatusCode::NOT_FOUND {
                 return Ok(None);
@@ -275,6 +296,17 @@ impl GitHub {
     // ---- user OAuth (admin sign-in) ----
 
     pub fn authorize_url(&self, redirect_uri: &str, state: &str) -> String {
+        if let Some(cid) = &self.cfg.oauth_client_id
+            && self.cfg.oauth_client_secret.is_some()
+        {
+            return format!(
+                "{}/login/oauth/authorize?client_id={}&redirect_uri={}&state={}&scope=repo",
+                self.cfg.web_url,
+                urlencoding::encode(cid),
+                urlencoding::encode(redirect_uri),
+                urlencoding::encode(state)
+            );
+        }
         format!(
             "{}/login/oauth/authorize?client_id={}&redirect_uri={}&state={}",
             self.cfg.web_url,
@@ -292,13 +324,18 @@ impl GitHub {
     }
 
     pub async fn exchange_code(&self, code: &str, redirect_uri: &str) -> Result<String, String> {
+        let (client_id, client_secret) =
+            match (&self.cfg.oauth_client_id, &self.cfg.oauth_client_secret) {
+                (Some(cid), Some(csec)) => (cid.as_str(), csec.as_str()),
+                _ => (self.cfg.client_id.as_str(), self.cfg.client_secret.as_str()),
+            };
         let resp = self
             .http
             .post(format!("{}/login/oauth/access_token", self.cfg.web_url))
             .header(header::ACCEPT, "application/json")
             .form(&[
-                ("client_id", self.cfg.client_id.as_str()),
-                ("client_secret", self.cfg.client_secret.as_str()),
+                ("client_id", client_id),
+                ("client_secret", client_secret),
                 ("code", code),
                 ("redirect_uri", redirect_uri),
             ])
@@ -310,6 +347,42 @@ impl GitHub {
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| format!("GitHub sign-in failed: {}", v["error"]))
+    }
+
+    /// Find `<login>/pas-memory` or create it as a new private repo using the user's OAuth token.
+    pub async fn ensure_memory_repo(&self, token: &str, login: &str) -> Result<GhRepo, String> {
+        let existing_path = format!("/repos/{login}/pas-memory");
+        let resp = self
+            .base(Method::GET, self.url(&existing_path), token)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status().is_success() {
+            return resp.json().await.map_err(|e| e.to_string());
+        }
+        if resp.status() != StatusCode::NOT_FOUND {
+            return Err(format!("GET {existing_path}: HTTP {}", resp.status()));
+        }
+        let resp = self
+            .base(Method::POST, self.url("/user/repos"), token)
+            .json(&json!({
+                "name": "pas-memory",
+                "description": "Personal agent memory (PAS)",
+                "private": true,
+                "auto_init": false,
+            }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let v: Value = resp.json().await.unwrap_or(Value::Null);
+            return Err(format!(
+                "POST /user/repos: HTTP {status}: {}",
+                v["message"].as_str().unwrap_or("")
+            ));
+        }
+        resp.json().await.map_err(|e| e.to_string())
     }
 
     async fn user_get<T: serde::de::DeserializeOwned>(
@@ -391,12 +464,18 @@ impl RepoBackend for GitHub {
                     self.last_ok.store(crate::now(), Ordering::Relaxed);
                     return Ok(cached.expect("304 only with an etag").1);
                 }
-                StatusCode::UNAUTHORIZED if attempt == 0 => {
-                    self.tokens
-                        .lock()
-                        .unwrap()
-                        .remove(&(r.installation_id, r.repo_id));
-                    continue;
+                StatusCode::UNAUTHORIZED => {
+                    if r.oauth_token.is_some() {
+                        return Err(RepoError::NoAccess);
+                    }
+                    if attempt == 0 {
+                        self.tokens
+                            .lock()
+                            .unwrap()
+                            .remove(&(r.installation_id, r.repo_id));
+                        continue;
+                    }
+                    return Err(other("head: unauthorized"));
                 }
                 StatusCode::NOT_FOUND => return Err(RepoError::NoAccess),
                 s if s.is_success() => {
