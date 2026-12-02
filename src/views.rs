@@ -17,7 +17,7 @@ fn page(title: &str, back: Option<&str>, nav: Option<Markup>, body: Markup) -> M
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { (title) " · PAS" }
-                style { (PreEscaped(STYLE)) (".page-back{display:flex;align-items:center;width:max-content;min-width:1.5rem;min-height:1.5rem;margin:-1rem 0 .25rem -.2rem;color:var(--muted);text-decoration:none}.page-back:hover,.page-back:focus-visible{color:var(--fg)}.copy-box{position:relative}.copy-box pre,.copy-box textarea{padding-inline-end:3.8rem;overflow-wrap:anywhere}.copy-box textarea{display:block;resize:vertical}.copy-box button[data-copy]{position:absolute;inset-block-start:.45rem;inset-inline-end:.9rem;width:2.4rem;height:2.2rem;margin:0}") }
+                style { (PreEscaped(STYLE)) (".page-back{display:flex;align-items:center;width:max-content;min-width:1.5rem;min-height:1.5rem;margin:-1rem 0 .25rem -.2rem;color:var(--muted);text-decoration:none}.page-back:hover,.page-back:focus-visible{color:var(--fg)}.copy-box{position:relative}.copy-box pre,.copy-box textarea{padding-inline-end:3.8rem;overflow-wrap:anywhere}.copy-box textarea{display:block;resize:vertical}.copy-box.taper pre{max-height:8.5rem;overflow:hidden;-webkit-mask-image:linear-gradient(180deg,#000 50%,transparent);mask-image:linear-gradient(180deg,#000 50%,transparent)}.copy-box button[data-copy]{position:absolute;inset-block-start:.45rem;inset-inline-end:.9rem;width:2.4rem;height:2.2rem;margin:0}") }
             }
             body {
                 @if let Some(nav) = nav { (nav) }
@@ -499,36 +499,36 @@ fn corner_copy(id: &str, label: &str) -> Markup {
 fn handoff(provider: &str, contact: Option<&str>, line: &str, prompt: &str) -> Markup {
     html! {
                 h2 { "Agent onboarding message" }
-                p { "After the login is in its vault, send the agent this one line. It contains no secrets." }
-                div class="copy-box" {
-                    pre id="handoff" { (line) }
-                    (corner_copy("handoff", "Copy onboarding message"))
+                p { "Send this to your agent—it contains no secrets and will prompt you to save the login in its vault first. If the agent asks you to confirm before connecting, reply yes." }
+                div class="copy-box taper" {
+                    pre id="full-prompt" { (prompt) }
+                    (corner_copy("full-prompt", "Copy onboarding prompt"))
                 }
                 @let p = crate::types::provider(provider);
                 @if p.id == "grok" {
-                    a href=(format!("https://cursor.com/grok-bot/link/v1/prompt?text={}", urlencoding::encode(line))) target="_blank" rel="noopener noreferrer" { "Open draft in primary Grok Bot ↗" }
+                    a href=(format!("https://cursor.com/grok-bot/link/v1/prompt?text={}", urlencoding::encode(line))) target="_blank" rel="noopener noreferrer" data-copy="full-prompt" { "Open draft in primary Grok Bot ↗" }
                 } @else if let (Some(number), Some(channel)) = (contact, p.texts) {
                     @match channel {
                         crate::types::Channel::Sms => {
-                            a href=(format!("sms:{number}&body={}", urlencoding::encode(line))) data-copy="handoff" { "Text " (p.label) " ↗" }
-                            p { "Opens Messages to your " (p.label) " with the message filled in, and copies it in case Messages leaves it out. Nothing is sent automatically." }
+                            a href=(format!("sms:{number}&body={}", urlencoding::encode(line))) data-copy="full-prompt" { "Text " (p.label) " ↗" }
+                            p { "Opens Messages to your " (p.label) " and copies the full prompt. Nothing is sent automatically." }
                         }
                         crate::types::Channel::WhatsApp => {
-                            a href=(format!("https://wa.me/{}?text={}", number.trim_start_matches('+'), urlencoding::encode(line))) target="_blank" rel="noopener noreferrer" data-copy="handoff" { "Message " (p.label) " on WhatsApp ↗" }
-                            p { "Opens your " (p.label) " chat in WhatsApp with the message filled in. Nothing is sent automatically." }
+                            a href=(format!("https://wa.me/{}?text={}", number.trim_start_matches('+'), urlencoding::encode(line))) target="_blank" rel="noopener noreferrer" data-copy="full-prompt" { "Message " (p.label) " on WhatsApp ↗" }
+                            p { "Opens your " (p.label) " chat in WhatsApp and copies the full prompt. Nothing is sent automatically." }
                         }
                     }
                 } @else if p.texts.is_some() && p.web.is_none() {
                     p { "Save your " (p.label) "'s number on its Manage page to text it from here. Each " (p.label) " has its own number." }
                 } @else if let Some(url) = p.web {
-                    a href=(url) target="_blank" rel="noopener noreferrer" data-copy="handoff" { "Copy and open " (p.label) " ↗" }
-                    p { "Paste the copied message in your " (p.label) " chat. Nothing is sent automatically." }
+                    a href=(url) target="_blank" rel="noopener noreferrer" data-copy="full-prompt" { "Copy and open " (p.label) " ↗" }
+                    p { "Paste the copied prompt in your " (p.label) " chat. Nothing is sent automatically." }
                 }
                 details {
-                    summary { "Full onboarding prompt (same thing, if the agent can't open links)" }
+                    summary { "Short link (if your agent prefers opening a URL)" }
                     div class="copy-box" {
-                        textarea id="full-prompt" rows="22" readonly { (prompt) }
-                        (corner_copy("full-prompt", "Copy full prompt"))
+                        pre id="handoff" { (line) }
+                        (corner_copy("handoff", "Copy short link"))
                     }
                 }
             p id="copy-status" role="status" {}
