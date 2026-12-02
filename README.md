@@ -15,11 +15,7 @@ own vault; they never get GitHub credentials.
 - **Run your own instance**: deploy, set `PAS_ALLOWED_USERS` to your GitHub login, open the URL,
   and click **Create the GitHub App**. No GitHub App to register by hand, no keys to copy.
 
-[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/prajwalshah19/pas)
-
-Also: Docker Compose on any VM, Fly.io (`fly.toml`), and Railway (`railway.json`). The Render,
-Fly.io, and Railway configs are untested so far. Vercel and
-DigitalOcean App Platform don't fit (no persistent volume). Full guide:
+Run it with Docker Compose on any VM. Vercel and DigitalOcean App Platform don't fit (no persistent volume). Full guide:
 [`docs/self-hosting.md`](docs/self-hosting.md).
 
 ## Run locally (no GitHub needed)

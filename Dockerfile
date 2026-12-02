@@ -13,7 +13,7 @@ COPY src src
 RUN touch src/main.rs src/lib.rs && cargo build --release --locked && mkdir -p /out/data/backups
 
 FROM gcr.io/distroless/cc-debian12:nonroot
-# PAS_USER=root suits hosts that mount volumes owned by root (Fly, Render): PAS starts as
+# PAS_USER=root suits hosts that mount volumes owned by root: PAS starts as
 # root, hands /data to uid 65532, and drops to it before serving. Default: never root.
 ARG PAS_USER=nonroot
 LABEL org.opencontainers.image.title="PAS relay" \
@@ -22,7 +22,7 @@ LABEL org.opencontainers.image.title="PAS relay" \
 COPY --from=build /src/target/release/pas /usr/local/bin/pas
 # A new named volume copies this directory, so the database dir is writable by nonroot (65532).
 COPY --from=build --chown=65532:65532 /out/data /data
-# Listens on $PORT when the host sets it (Railway, Render), else 8080. PAS_BIND overrides both.
+# Listens on $PORT when the host sets it, else 8080. PAS_BIND overrides both.
 ENV PAS_DATA_DIR=/data PAS_DB_PATH=/data/pas.db PAS_BACKUP_DIR=/data/backups
 EXPOSE 8080
 USER ${PAS_USER}

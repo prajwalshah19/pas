@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Smoke-tests a built PAS image: it serves /healthz as its own user, and when started as root
-# (as Railway and Render start it, with a root-owned volume) it takes over /data and drops
+# (as hosts with a root-owned volume do) it takes over /data and drops
 # to uid 65532 before serving.
 set -euo pipefail
 IMAGE=${1:?usage: smoke-image.sh IMAGE}
@@ -17,7 +17,7 @@ wait_healthy() {
   docker logs "$2"; return 1
 }
 
-# Default user, port from $PORT (as Railway and Render set it).
+# Default user, port from $PORT (as many hosts set it).
 docker run -d --name pas-smoke-user "${ENVS[@]}" -e PORT=9090 -p 18080:9090 "$IMAGE" >/dev/null
 wait_healthy 18080 pas-smoke-user
 echo "default user: healthy on \$PORT"

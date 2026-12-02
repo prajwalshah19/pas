@@ -22,7 +22,7 @@ async fn main() {
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
 
-    // Hosts that mount volumes owned by root (Fly, Railway, Render) start PAS as root; it
+    // Hosts that mount volumes owned by root start PAS as root; it
     // hands the data dir to the unprivileged user and drops to it before anything else.
     #[cfg(unix)]
     if let Err(e) = drop_root() {

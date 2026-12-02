@@ -118,18 +118,14 @@ pub struct Config {
     pub dev_login: bool,
 }
 
-/// `PAS_BIND`, else `0.0.0.0:$PORT` (Railway, Render, and others set `PORT`), else `0.0.0.0:8080`.
+/// `PAS_BIND`, else `0.0.0.0:$PORT` (hosts that set `PORT`), else `0.0.0.0:8080`.
 pub fn bind_from_env() -> String {
     bind_from_lookup(&|k: &str| env::var(k).ok().filter(|v| !v.is_empty()))
 }
 
-/// `PAS_BASE_URL`, else the public URL the host platform announces.
+/// `PAS_BASE_URL`, without a trailing slash.
 fn base_url_from(get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    get("PAS_BASE_URL")
-        .or_else(|| get("RAILWAY_PUBLIC_DOMAIN").map(|d| format!("https://{d}")))
-        .or_else(|| get("RENDER_EXTERNAL_URL"))
-        .or_else(|| get("FLY_APP_NAME").map(|a| format!("https://{a}.fly.dev")))
-        .map(|u| u.trim_end_matches('/').to_owned())
+    get("PAS_BASE_URL").map(|u| u.trim_end_matches('/').to_owned())
 }
 
 pub fn app_credentials_path(data_dir: &Path) -> PathBuf {
@@ -377,27 +373,20 @@ mod tests {
     }
 
     #[test]
-    fn platform_urls_and_port() {
+    fn base_url_and_port() {
         let d = tmpdir("urls");
         let db = d.join("pas.db");
         let db = db.to_str().unwrap();
         let c = cfg(&[
             ("PAS_DB_PATH", db),
-            ("RAILWAY_PUBLIC_DOMAIN", "pas-x.up.railway.app"),
+            ("PAS_BASE_URL", "https://m.example"),
             ("PORT", "9000"),
         ])
         .unwrap();
-        assert_eq!(c.base_url, "https://pas-x.up.railway.app");
         assert_eq!(c.bind, "0.0.0.0:9000");
-        let c = cfg(&[("PAS_DB_PATH", db), ("FLY_APP_NAME", "my-pas")]).unwrap();
-        assert_eq!(c.base_url, "https://my-pas.fly.dev");
+        let c = cfg(&[("PAS_DB_PATH", db), ("PAS_BASE_URL", "https://m.example")]).unwrap();
         assert_eq!(c.bind, "0.0.0.0:8080");
-        let c = cfg(&[
-            ("PAS_DB_PATH", db),
-            ("PAS_BASE_URL", "https://m.example/"),
-            ("RENDER_EXTERNAL_URL", "https://x.onrender.com"),
-        ])
-        .unwrap();
+        let c = cfg(&[("PAS_DB_PATH", db), ("PAS_BASE_URL", "https://m.example/")]).unwrap();
         assert_eq!(c.base_url, "https://m.example");
         assert!(cfg(&[("PAS_DB_PATH", db)]).is_err(), "no base URL");
     }

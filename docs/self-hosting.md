@@ -18,15 +18,12 @@ Run exactly one instance per volume: SQLite isn't shared between replicas.
 
 ## Where to run it
 
-Docker Compose has been run locally. The Fly.io, Render, and Railway configs are written to each
-platform's docs but **untested**: expect to adjust them on a first deploy.
+Docker Compose has been run locally. Hosted platforms (Fly.io, Render, Railway) aren't supported
+for now.
 
 | Target | Fits? | Notes |
 | --- | --- | --- |
 | Docker Compose on any VM (DigitalOcean Droplet, Hetzner, OCI, a home server) | Yes | Cheapest and simplest. `--profile tls` adds Caddy with Let's Encrypt. |
-| Fly.io | Yes (untested) | `fly.toml` included. Volume + always-on machine. |
-| Render | Yes (untested) | `render.yaml` Blueprint and Deploy button. Needs a paid instance for the disk. |
-| Railway | Yes (untested) | `railway.json` included. Add a volume and `RAILWAY_RUN_UID=0` (below). |
 | Vercel | No | Vercel runs containers as request-driven Functions that scale to zero, with a read-only filesystem and no volumes. PAS needs a durable SQLite file and an always-on process (hourly purge, daily backup). Running it there would mean moving identity to an external database. |
 | DigitalOcean App Platform | No | No volumes: the SQLite file is lost on every deploy. Use a Droplet with Compose instead. |
 
@@ -37,7 +34,7 @@ a secret through a web form, and its logs never print one.
 
 | Variable | Default | |
 | --- | --- | --- |
-| `PAS_BASE_URL` | Railway, Render, and Fly's URL | Public https URL, no trailing slash. |
+| `PAS_BASE_URL` | required | Public https URL, no trailing slash. |
 | `PAS_ALLOWED_USERS` | unset (anyone) | GitHub logins allowed to sign in as admins, comma-separated. `*` = anyone, explicitly. **Required for first-run App setup**, and the App's owner (you, or your organization) must be in it. Set it on a personal instance. |
 | `PAS_SECRET_KEY` / `PAS_SECRET_KEY_FILE` | `PAS_DATA_DIR/secret.key`, generated | 32 bytes, base64. Encrypts stored TOTP secrets. Keep it with the database. |
 | `PAS_DATA_DIR` | `/data` in the image | Database, generated key, first-run App credentials. |
@@ -89,42 +86,6 @@ PAS_DOMAIN=pas.example.com docker compose --profile tls up -d --build   # or Cad
 Point DNS at the machine first when using `--profile tls`. To run the published image
 instead of building, set `PAS_IMAGE=ghcr.io/prajwalshah19/pas:latest`.
 The container runs read-only, without capabilities, as uid 65532.
-
-## Fly.io
-
-Untested so far: this config hasn't been deployed end to end yet.
-
-```sh
-fly launch --copy-config --no-deploy --name <app>   # from a clone of this repo
-fly volumes create pas_data --size 1
-fly secrets set PAS_ALLOWED_USERS=<your-login>
-fly deploy
-```
-
-Open `https://<app>.fly.dev`. Fly chowns the volume to the image's user, so PAS runs as
-uid 65532 from the start.
-
-## Render
-
-Untested so far: this config hasn't been deployed end to end yet.
-
-Click **Deploy to Render** in the README (or New → Blueprint on a fork). Enter
-`PAS_ALLOWED_USERS` when asked. The Blueprint uses the `starter` plan, because Render disks
-need a paid instance. Render mounts the disk as root, so the Blueprint sets `PAS_USER=root`:
-the container starts as root, hands `/data` to uid 65532, and drops to it before serving.
-
-## Railway
-
-Untested so far: this config hasn't been deployed end to end yet.
-
-From a fork or the template: New Project → Deploy from GitHub repo. Then on the service:
-
-1. **Volume**: add one mounted at `/data`.
-2. **Variables**: `PAS_ALLOWED_USERS=<your-login>` and `RAILWAY_RUN_UID=0`. Railway mounts
-   volumes as root, so it must start PAS as root; PAS drops to uid 65532 itself.
-3. **Networking**: generate a domain. PAS reads `RAILWAY_PUBLIC_DOMAIN` and `PORT`.
-
-`railway.json` sets the Dockerfile build, `/healthz`, and one replica.
 
 ## After deploy
 
