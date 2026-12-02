@@ -42,7 +42,6 @@ a secret through a web form, and its logs never print one.
 | `PAS_BIND` | `0.0.0.0:$PORT`, else `0.0.0.0:8080` | |
 | `PAS_BACKEND` | `github` | `memory` for local development only. |
 | `PAS_WRITES_PER_HOUR` | `60` | Per agent. |
-| `PAS_TEMPLATE_REPO` | unset | `owner/name` of a template repo for Setup's "create repo" link (GitHub App mode). Unset: an empty private repo, which PAS fills on connect. |
 | `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET` | unset | Classic GitHub OAuth App for **1-click setup** (`scope=repo`). Can be used alone (no GitHub App or PEM key needed) or alongside `GITHUB_APP_*` to keep existing App installations working. |
 | `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY_FILE` (or `GITHUB_APP_PRIVATE_KEY`), `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GITHUB_WEBHOOK_SECRET` | unset | Only for a GitHub App you registered by hand. Unset (when `GITHUB_OAUTH_*` is also unset): create it at `/setup/github-app`. |
 | `GITHUB_API_URL`, `GITHUB_WEB_URL` | github.com | For GitHub Enterprise Server. |

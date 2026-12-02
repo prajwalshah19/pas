@@ -28,7 +28,6 @@ async fn instance(server: &MockServer, allowed: Allowed) -> Shared {
         oauth_client_secret: None,
         api_url: server.uri(),
         web_url: server.uri(),
-        template_repo: "o/template".into(),
     };
     let cfg = Config {
         base_url: "https://pas.example.org".into(),
@@ -40,7 +39,6 @@ async fn instance(server: &MockServer, allowed: Allowed) -> Shared {
         data_dir: std::env::temp_dir(),
         github_api_url: server.uri(),
         github_web_url: server.uri(),
-        template_repo: String::new(),
         allowed,
         writes_per_hour: 60,
         dev_login: false,

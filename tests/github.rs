@@ -20,7 +20,6 @@ fn gh(server: &MockServer) -> GitHub {
         oauth_client_secret: None,
         api_url: server.uri(),
         web_url: server.uri(),
-        template_repo: "o/template".into(),
     })
     .unwrap()
 }
