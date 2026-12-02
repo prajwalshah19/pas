@@ -25,7 +25,6 @@ fn config(backend: BackendKind, allowed: Allowed) -> Config {
         github: None,
         github_api_url: "http://127.0.0.1:9".into(),
         github_web_url: "https://github.com".into(),
-        template_repo: String::new(),
         allowed,
         writes_per_hour: 60,
         dev_login: false,
@@ -249,7 +248,6 @@ async fn one_click_oauth_creates_and_seeds_private_repo() {
         oauth_client_secret: Some("oauth_secret".into()),
         api_url: server.uri(),
         web_url: server.uri(),
-        template_repo: String::new(),
     };
     let mut cfg = config(BackendKind::GitHub, Allowed::Open);
     cfg.github = Some(gh_cfg.clone());

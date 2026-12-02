@@ -433,19 +433,10 @@ pub async fn setup(State(st): State<Shared>, Admin(p): Admin) -> ApiResult<Html<
         Some(gh) if gh.config().has_app() && !gh.config().is_oauth_one_click() => {
             let cfg = gh.config();
             let login = urlencoding::encode(&p.org.admin_gh_login);
-            let url = match cfg.template_repo.split_once('/') {
-                Some((owner, name)) => format!(
-                    "{}/new?template_owner={}&template_name={}&owner={login}&name=memory&visibility=private",
-                    cfg.web_url,
-                    urlencoding::encode(owner),
-                    urlencoding::encode(name)
-                ),
-                // No template repo: an empty private repo, which PAS fills on connect.
-                None => format!(
-                    "{}/new?owner={login}&name=memory&visibility=private",
-                    cfg.web_url
-                ),
-            };
+            let url = format!(
+                "{}/new?owner={login}&name=pas-memory&visibility=private",
+                cfg.web_url
+            );
             (Some(url), Some(gh.install_url()))
         }
         _ => (None, None),

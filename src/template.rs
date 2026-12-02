@@ -1,5 +1,5 @@
-//! The memory repo template, embedded so the memory backend (and tests) can seed a repo.
-//! The same files go into the `pas-memory-template` GitHub repo.
+//! The memory repo starter template, embedded in the binary so PAS can seed any new or
+//! empty memory repo on connect (and in the memory backend/tests).
 
 pub const FILES: &[(&str, &str)] = &[
     ("README.md", include_str!("../template/README.md")),

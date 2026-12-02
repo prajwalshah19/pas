@@ -110,7 +110,7 @@ To pull the prebuilt multi-arch image (`linux/amd64`, `linux/arm64`) instead of 
 
 ## Protocol
 
-Every memory repository starts from [`template/`](template/) (also published as [`prajwalshah19/pas-memory-template`](https://github.com/prajwalshah19/pas-memory-template)). [`template/README.md`](template/README.md) is the agent-facing contract.
+Every memory repository is seeded from [`template/`](template/) (embedded in the binary). [`template/README.md`](template/README.md) is the agent-facing contract.
 
 ### HTTP API
 
@@ -177,7 +177,6 @@ Releases are built and published via GitHub Actions:
 | [`docs/self-hosting.md`](docs/self-hosting.md) | Deployment guide, environment variables, 1-click OAuth vs. GitHub App setup |
 | [`SECURITY.md`](SECURITY.md) | Threat model, trust boundaries, and vulnerability reporting |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Development setup, test suite, project structure, and PR guidelines |
-| [`prajwalshah19/pas-memory-template`](https://github.com/prajwalshah19/pas-memory-template) | Public starter template repository for new PAS memory repos |
 
 ## Contributing
 

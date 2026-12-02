@@ -30,9 +30,6 @@ pub struct GitHubConfig {
     pub oauth_client_secret: Option<String>,
     pub api_url: String,
     pub web_url: String,
-    /// `owner/name` of a template repo for the "create repo" link. Empty: link to a new
-    /// empty private repo instead; PAS seeds it from the embedded template on connect.
-    pub template_repo: String,
 }
 
 impl GitHubConfig {
@@ -111,7 +108,6 @@ pub struct Config {
     pub github: Option<GitHubConfig>,
     pub github_api_url: String,
     pub github_web_url: String,
-    pub template_repo: String,
     pub allowed: Allowed,
     pub writes_per_hour: i64,
     /// Enables `/auth/dev`, an admin sign-in without GitHub. Only allowed with the memory backend.
@@ -210,7 +206,6 @@ impl Config {
             oauth_client_secret: None,
             api_url: self.github_api_url.clone(),
             web_url: self.github_web_url.clone(),
-            template_repo: self.template_repo.clone(),
         }
     }
 
@@ -244,7 +239,6 @@ impl Config {
         let github_api_url =
             get("GITHUB_API_URL").unwrap_or_else(|| "https://api.github.com".into());
         let github_web_url = get("GITHUB_WEB_URL").unwrap_or_else(|| "https://github.com".into());
-        let template_repo = get("PAS_TEMPLATE_REPO").unwrap_or_default();
 
         let base_url = base_url_from(get).ok_or(
             "PAS_BASE_URL must be set (the public https URL of this instance)".to_string(),
@@ -260,7 +254,6 @@ impl Config {
             github: None,
             github_api_url,
             github_web_url,
-            template_repo,
             allowed: Allowed::parse(get("PAS_ALLOWED_USERS").as_deref()),
             writes_per_hour: get("PAS_WRITES_PER_HOUR")
                 .map(|v| {
@@ -302,7 +295,6 @@ impl Config {
                     oauth_client_secret,
                     api_url: cfg.github_api_url.clone(),
                     web_url: cfg.github_web_url.clone(),
-                    template_repo: cfg.template_repo.clone(),
                 })
             } else if oauth_client_id.is_some() {
                 // Pure 1-click OAuth App mode: no GitHub App or PEM key required.
@@ -317,7 +309,6 @@ impl Config {
                     oauth_client_secret,
                     api_url: cfg.github_api_url.clone(),
                     web_url: cfg.github_web_url.clone(),
-                    template_repo: cfg.template_repo.clone(),
                 })
             } else {
                 // An App created by first-run setup, saved in the data dir.
