@@ -1222,14 +1222,18 @@ async fn prompts_credentials_page_and_readme_upgrade() {
     assert_eq!(pas::views::ago(59), "just now");
     assert_eq!(pas::views::ago(3 * 3600 + 5), "3 h ago");
 
-    // Onboarding discovery prompt covers two-way sync and points agents to /prompts/import.
+    // Onboarding prompt asks the agent to prompt for vault login if missing, sync both ways,
+    // and avoids chaining external /prompts/import fetches.
     let onboard = t
         .req("GET", "/prompts/onboard?org=dev&agent=marley", &[], "")
         .await;
     assert_eq!(onboard.status, 200);
     assert!(
-        onboard.body.contains("dump everything worth keeping")
-            && onboard.body.contains("/prompts/import?source="),
+        onboard
+            .body
+            .contains("prompt me to save it through your vault first")
+            && onboard.body.contains("Share relevant notes and context")
+            && !onboard.body.contains("/prompts/import"),
         "{}",
         onboard.body
     );
