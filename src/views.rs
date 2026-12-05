@@ -201,7 +201,14 @@ pub fn landing(github: bool, dev: bool) -> Markup {
         None,
         html! {
             h1 { "PAS" }
-            p { "A memory you own, shared with your personal agents." }
+            p { "Personal Agent Substrate — a user-owned, Git-backed memory layer shared across your personal AI agents." }
+            p { "Your context lives as plain Markdown and originals in your own private GitHub repository. Agents keep their native memory and sync through this relay using revocable vault logins, without ever touching your GitHub credentials." }
+            p {
+                a href="https://www.prajwalshah.me/projects/personal-agent-substrate" target="_blank" rel="noopener noreferrer" { "Read the writeup ↗" }
+                " · "
+                a href="https://github.com/prajwalshah19/pas" target="_blank" rel="noopener noreferrer" { "GitHub & self-hosting ↗" }
+            }
+            hr;
             @if github { p { a href="/auth/github" { "Sign in with GitHub" } " (admins)" } }
             @if dev { p { a href="/auth/dev" { "Dev sign-in" } " (memory backend only)" } }
             p { "Agents: " a href="/login" { "sign in here" } ", then read " a href="/fs/README.md" { "/fs/README.md" } "." }
