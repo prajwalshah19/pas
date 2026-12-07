@@ -93,6 +93,126 @@ pub struct CallbackQuery {
     state: Option<String>,
 }
 
+async fn find_or_create_org(
+    st: &Shared,
+    user: &crate::repo::github::GhUser,
+) -> ApiResult<crate::store::Org> {
+    if let Some(o) = st.store.org_by_admin(user.id).await? {
+        return Ok(o);
+    }
+    let name = user
+        .name
+        .clone()
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| user.login.clone());
+    Ok(st
+        .store
+        .create_org(
+            OrgSlug::from_login(&user.login).as_str(),
+            user.id,
+            &user.login,
+            &name,
+        )
+        .await?)
+}
+
+async fn seed_connected_repo(
+    st: &Shared,
+    org: &crate::store::Org,
+    r: &RepoRef,
+    setup_hint: &str,
+) -> String {
+    if let Err(e) = seed_template(st, r, &org.admin_name, &org.slug).await {
+        tracing::warn!(error = %e, repo = %r.full_name, "could not add the PAS template");
+        return format!(
+            "Connected {}, but PAS couldn't add its starter files ({e}).{setup_hint}",
+            r.full_name
+        );
+    }
+    if let Err(e) = personalize_readme(st, r, &org.admin_name, &org.slug).await {
+        tracing::warn!(error = %e, "could not personalize README");
+    }
+    format!("Connected {}.", r.full_name)
+}
+
+async fn connect_oauth_repo(
+    st: &Shared,
+    gh: &crate::repo::github::GitHub,
+    org: &crate::store::Org,
+    login: &str,
+    token: &str,
+) -> ApiResult<String> {
+    let enc_tok = crate::crypto::encrypt(&st.cfg.secret_key, token.as_bytes());
+    if org.repo_id.is_some() {
+        st.store.set_oauth_token(&org.id, &enc_tok).await?;
+        return Ok("Signed in.".into());
+    }
+    let repo = gh
+        .ensure_memory_repo(token, login)
+        .await
+        .map_err(ApiError::internal)?;
+    st.store
+        .set_oauth_repo(&org.id, repo.id, &repo.full_name, &enc_tok)
+        .await?;
+    st.store
+        .audit(&org.id, "owner", "setup", Some(&repo.full_name), 200, None)
+        .await;
+    let r = RepoRef {
+        installation_id: 0,
+        repo_id: repo.id,
+        full_name: repo.full_name,
+        oauth_token: Some(token.to_owned()),
+    };
+    Ok(seed_connected_repo(st, org, &r, "").await)
+}
+
+async fn connect_app_installation(
+    st: &Shared,
+    gh: &crate::repo::github::GitHub,
+    org: &crate::store::Org,
+    token: &str,
+    installation_id: i64,
+) -> ApiResult<Result<String, Response>> {
+    let ids = gh
+        .user_installation_ids(token)
+        .await
+        .map_err(ApiError::internal)?;
+    if !ids.contains(&installation_id) {
+        return Err(ApiError::Forbidden("that installation isn't yours".into()));
+    }
+    let repos = gh
+        .installation_repos(token, installation_id)
+        .await
+        .map_err(ApiError::internal)?;
+    if repos.len() != 1 {
+        return Ok(Err(Html(views::message(
+            "Pick one repo",
+            "Install the PAS app on exactly one repository: your memory repo. Change the installation on GitHub, then try again.",
+        ).into_string()).into_response()));
+    }
+    let repo = &repos[0];
+    st.store
+        .set_installation(&org.id, installation_id, repo.id, &repo.full_name)
+        .await?;
+    st.store
+        .audit(&org.id, "owner", "setup", Some(&repo.full_name), 200, None)
+        .await;
+    let r = RepoRef {
+        installation_id,
+        repo_id: repo.id,
+        full_name: repo.full_name.clone(),
+        oauth_token: None,
+    };
+    let note = seed_connected_repo(
+        st,
+        org,
+        &r,
+        " Check the repo has a main branch, then use Setup → Update README.",
+    )
+    .await;
+    Ok(Ok(note))
+}
+
 pub async fn github_callback(
     State(st): State<Shared>,
     jar: CookieJar,
@@ -113,7 +233,6 @@ pub async fn github_callback(
         ));
     }
     let jar = jar.remove(removal(OAUTH_COOKIE, "/auth/github"));
-
     let token = gh
         .exchange_code(&code, &callback_url(&st))
         .await
@@ -126,101 +245,17 @@ pub async fn github_callback(
             user.login
         )));
     }
-    let org = match st.store.org_by_admin(user.id).await? {
-        Some(o) => o,
-        None => {
-            let name = user
-                .name
-                .clone()
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| user.login.clone());
-            st.store
-                .create_org(
-                    OrgSlug::from_login(&user.login).as_str(),
-                    user.id,
-                    &user.login,
-                    &name,
-                )
-                .await?
-        }
-    };
-
-    let mut note = "Signed in.".to_owned();
-    if gh.config().is_oauth_one_click() {
-        let enc_tok = crate::crypto::encrypt(&st.cfg.secret_key, token.as_bytes());
-        if org.repo_id.is_none() {
-            let repo = gh
-                .ensure_memory_repo(&token, &user.login)
-                .await
-                .map_err(ApiError::internal)?;
-            st.store
-                .set_oauth_repo(&org.id, repo.id, &repo.full_name, &enc_tok)
-                .await?;
-            st.store
-                .audit(&org.id, "owner", "setup", Some(&repo.full_name), 200, None)
-                .await;
-            let r = RepoRef {
-                installation_id: 0,
-                repo_id: repo.id,
-                full_name: repo.full_name.clone(),
-                oauth_token: Some(token.clone()),
-            };
-            note = format!("Connected {}.", repo.full_name);
-            if let Err(e) = seed_template(&st, &r, &org.admin_name, &org.slug).await {
-                tracing::warn!(error = %e, repo = %repo.full_name, "could not add the PAS template");
-                note = format!(
-                    "Connected {}, but PAS couldn't add its starter files ({e}).",
-                    repo.full_name
-                );
-            } else if let Err(e) = personalize_readme(&st, &r, &org.admin_name, &org.slug).await {
-                tracing::warn!(error = %e, "could not personalize README");
-            }
-        } else {
-            st.store.set_oauth_token(&org.id, &enc_tok).await?;
-        }
+    let org = find_or_create_org(&st, &user).await?;
+    let note = if gh.config().is_oauth_one_click() {
+        connect_oauth_repo(&st, &gh, &org, &user.login, &token).await?
     } else if let Ok(installation_id) = inst.parse::<i64>() {
-        // The installation_id came through the browser: confirm this user can actually see it.
-        let ids = gh
-            .user_installation_ids(&token)
-            .await
-            .map_err(ApiError::internal)?;
-        if !ids.contains(&installation_id) {
-            return Err(ApiError::Forbidden("that installation isn't yours".into()));
+        match connect_app_installation(&st, &gh, &org, &token, installation_id).await? {
+            Ok(n) => n,
+            Err(resp) => return Ok(resp),
         }
-        let repos = gh
-            .installation_repos(&token, installation_id)
-            .await
-            .map_err(ApiError::internal)?;
-        if repos.len() != 1 {
-            return Ok(Html(views::message(
-                "Pick one repo",
-                "Install the PAS app on exactly one repository: your memory repo. Change the installation on GitHub, then try again.",
-            ).into_string()).into_response());
-        }
-        let repo = &repos[0];
-        st.store
-            .set_installation(&org.id, installation_id, repo.id, &repo.full_name)
-            .await?;
-        st.store
-            .audit(&org.id, "owner", "setup", Some(&repo.full_name), 200, None)
-            .await;
-        let r = RepoRef {
-            installation_id,
-            repo_id: repo.id,
-            full_name: repo.full_name.clone(),
-            oauth_token: None,
-        };
-        note = format!("Connected {}.", repo.full_name);
-        if let Err(e) = seed_template(&st, &r, &org.admin_name, &org.slug).await {
-            tracing::warn!(error = %e, repo = %repo.full_name, "could not add the PAS template");
-            note = format!(
-                "Connected {}, but PAS couldn't add its starter files ({e}). Check the repo has a main branch, then use Setup → Update README.",
-                repo.full_name
-            );
-        } else if let Err(e) = personalize_readme(&st, &r, &org.admin_name, &org.slug).await {
-            tracing::warn!(error = %e, "could not personalize README");
-        }
-    }
+    } else {
+        "Signed in.".into()
+    };
 
     let s = st
         .store
@@ -612,7 +647,7 @@ pub async fn agents_page(State(st): State<Shared>, Admin(p): Admin) -> ApiResult
         views::agents_page(
             &agents,
             &st.store.sync_times(&p.org.id).await?,
-            crate::now(),
+            st.now(),
             p.csrf.as_deref().unwrap_or(""),
             &p.org.slug,
         )

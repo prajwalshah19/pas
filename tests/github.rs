@@ -1,6 +1,8 @@
 //! GitHub backend against a mock GitHub API (wiremock). The key in tests/fixtures is a
 //! throwaway generated for these tests only.
 
+#![allow(clippy::unwrap_used, clippy::too_many_lines)]
+
 use pas::config::GitHubConfig;
 use pas::repo::github::GitHub;
 use pas::repo::{Author, Change, CommitOutcome, RepoBackend, RepoRef};

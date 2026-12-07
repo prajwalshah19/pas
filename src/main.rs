@@ -2,18 +2,19 @@ use pas::config::{BackendKind, Config};
 use pas::repo::RepoBackend;
 use pas::repo::github::{GitHub, GitHubSlot};
 use pas::repo::memory::MemoryBackend;
-use pas::state::AppState;
+use pas::state::{AppState, Shared};
 use pas::store::Store;
 use std::sync::Arc;
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() {
-    // `pas healthcheck`: for Docker's HEALTHCHECK (the runtime image has no curl).
-    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
-        std::process::exit(if healthcheck().await { 0 } else { 1 });
-    }
+type Backends = (
+    Arc<dyn RepoBackend>,
+    Option<Arc<GitHubSlot>>,
+    Option<Arc<MemoryBackend>>,
+);
 
+fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
@@ -21,37 +22,12 @@ async fn main() {
         )
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
+}
 
-    // Hosts that mount volumes owned by root start PAS as root; it
-    // hands the data dir to the unprivileged user and drops to it before anything else.
-    #[cfg(unix)]
-    if let Err(e) = drop_root() {
-        eprintln!("privilege drop: {e}");
-        std::process::exit(2);
-    }
-
-    let cfg = Config::from_env().unwrap_or_else(|e| {
-        eprintln!("config error: {e}");
-        std::process::exit(2);
-    });
-    let store = Store::connect(&cfg.db_url).await.unwrap_or_else(|e| {
-        eprintln!("database error: {e}");
-        std::process::exit(2);
-    });
-
-    type Backends = (
-        Arc<dyn RepoBackend>,
-        Option<Arc<GitHubSlot>>,
-        Option<Arc<MemoryBackend>>,
-    );
-    let (backend, github, memory): Backends = match cfg.backend {
+fn build_backends(cfg: &Config) -> Result<Backends, String> {
+    match cfg.backend {
         BackendKind::GitHub => {
-            let gh = cfg.github.clone().map(|c| {
-                GitHub::new(c).unwrap_or_else(|e| {
-                    eprintln!("github error: {e}");
-                    std::process::exit(2);
-                })
-            });
+            let gh = cfg.github.clone().map(GitHub::new).transpose()?;
             if gh.is_none() {
                 tracing::warn!(
                     url = %format!("{}/setup/github-app", cfg.base_url),
@@ -64,68 +40,107 @@ async fn main() {
                 );
             }
             let slot = Arc::new(GitHubSlot::new(gh));
-            (slot.clone(), Some(slot), None)
+            Ok((slot.clone(), Some(slot), None))
         }
         BackendKind::Memory => {
             tracing::warn!("PAS_BACKEND=memory: files live in memory and are lost on restart");
             let m = Arc::new(MemoryBackend::new());
-            (m.clone(), None, Some(m))
+            Ok((m.clone(), None, Some(m)))
         }
-    };
-
-    let bind = cfg.bind.clone();
-    let st = AppState::new(cfg, store, backend, github);
-    if let Some(m) = &memory {
-        pas::seed_dev(&st, m).await.unwrap_or_else(|e| {
-            eprintln!("seed error: {e}");
-            std::process::exit(2);
-        });
     }
+}
 
-    // Cleanup of expired sessions, codes, and counters, plus a daily database backup.
-    let bg_store = st.store.clone();
+fn spawn_maintenance(
+    st: &Shared,
+    mut stop_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let store = st.store.clone();
+    let clock = st.clock.clone();
     let backup_dir = std::env::var("PAS_BACKUP_DIR")
         .ok()
         .filter(|v| !v.is_empty());
     tokio::spawn(async move {
         let mut last_backup = 0i64;
         loop {
-            if let Err(e) = bg_store.purge().await {
+            if let Err(e) = store.purge().await {
                 tracing::warn!(error = %e, "purge failed");
             }
             if let Some(dir) = &backup_dir
-                && pas::now() - last_backup >= 86400
+                && clock.now().saturating_sub(last_backup) >= 86400
             {
-                match bg_store.backup(dir, 14).await {
+                match store.backup(dir, 14).await {
                     Ok(path) => {
-                        last_backup = pas::now();
+                        last_backup = clock.now();
                         tracing::info!(%path, "database backup written");
                     }
                     Err(e) => tracing::error!(error = %e, "database backup failed"),
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(3600)) => {}
+                _ = stop_rx.changed() => break,
+            }
         }
-    });
-
-    let app = pas::router(st);
-    let listener = tokio::net::TcpListener::bind(&bind)
-        .await
-        .unwrap_or_else(|e| {
-            eprintln!("bind {bind}: {e}");
-            std::process::exit(2);
-        });
-    tracing::info!(%bind, "PAS relay listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown())
-        .await
-        .expect("server");
+    })
 }
 
-/// Docker stops containers with SIGTERM; finish in-flight requests first.
-async fn shutdown() {
+fn fatal(context: &str, err: impl std::fmt::Display) -> ! {
+    eprintln!("{context}: {err}");
+    std::process::exit(2);
+}
+
+#[tokio::main]
+async fn main() {
+    // `pas healthcheck`: for Docker's HEALTHCHECK (the runtime image has no curl).
+    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
+        std::process::exit(if healthcheck().await { 0 } else { 1 });
+    }
+    init_tracing();
+
+    #[cfg(unix)]
+    if let Err(e) = drop_root() {
+        fatal("privilege drop", e);
+    }
+
+    let cfg = Config::from_env().unwrap_or_else(|e| fatal("config error", e));
+    let store = Store::connect(&cfg.db_url)
+        .await
+        .unwrap_or_else(|e| fatal("database error", e));
+    let (backend, github, memory) =
+        build_backends(&cfg).unwrap_or_else(|e| fatal("backend error", e));
+
+    let bind = cfg.bind.clone();
+    let st = AppState::new(cfg, store, backend, github);
+    if let Some(m) = &memory
+        && let Err(e) = pas::seed_dev(&st, m).await
+    {
+        fatal("seed error", e);
+    }
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let bg = spawn_maintenance(&st, stop_rx);
+    let listener = tokio::net::TcpListener::bind(&bind)
+        .await
+        .unwrap_or_else(|e| fatal(&format!("bind {bind}"), e));
+    tracing::info!(%bind, "PAS relay listening");
+
+    let serve_res = axum::serve(listener, pas::router(st))
+        .with_graceful_shutdown(shutdown(stop_tx))
+        .await;
+    if let Err(e) = bg.await {
+        tracing::warn!(error = %e, "maintenance task join error");
+    }
+    if let Err(e) = serve_res {
+        fatal("server", e);
+    }
+}
+
+/// Docker stops containers with SIGTERM; finish in-flight requests and stop background tasks.
+async fn shutdown(stop_tx: watch::Sender<bool>) {
     let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::warn!(error = %e, "ctrl_c handler failed");
+        }
     };
     #[cfg(unix)]
     let term = async {
@@ -137,6 +152,7 @@ async fn shutdown() {
     #[cfg(not(unix))]
     let term = std::future::pending::<()>();
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+    stop_tx.send_replace(true);
 }
 
 async fn healthcheck() -> bool {

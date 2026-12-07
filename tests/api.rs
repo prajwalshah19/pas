@@ -1,5 +1,7 @@
 //! End-to-end tests of the HTTP API against the in-memory backend.
 
+#![allow(clippy::unwrap_used, clippy::too_many_lines)]
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};

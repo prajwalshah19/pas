@@ -1,5 +1,7 @@
 //! Self-hosting: first-run GitHub App setup and seeding a newly connected repo.
 
+#![allow(clippy::unwrap_used, clippy::too_many_lines)]
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;

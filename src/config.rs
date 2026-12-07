@@ -214,8 +214,6 @@ impl Config {
     }
 
     pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Result<Self, String> {
-        let need = |k: &str| get(k).ok_or_else(|| format!("{k} must be set"));
-
         let backend = match get("PAS_BACKEND").as_deref().unwrap_or("github") {
             "github" => BackendKind::GitHub,
             "memory" => BackendKind::Memory,
@@ -235,11 +233,6 @@ impl Config {
                 .unwrap_or_else(|| PathBuf::from("."))
         });
         let secret_key = secret_key(get, &data_dir)?;
-
-        let github_api_url =
-            get("GITHUB_API_URL").unwrap_or_else(|| "https://api.github.com".into());
-        let github_web_url = get("GITHUB_WEB_URL").unwrap_or_else(|| "https://github.com".into());
-
         let base_url = base_url_from(get).ok_or(
             "PAS_BASE_URL must be set (the public https URL of this instance)".to_string(),
         )?;
@@ -252,8 +245,9 @@ impl Config {
             secret_key,
             backend: backend.clone(),
             github: None,
-            github_api_url,
-            github_web_url,
+            github_api_url: get("GITHUB_API_URL")
+                .unwrap_or_else(|| "https://api.github.com".into()),
+            github_web_url: get("GITHUB_WEB_URL").unwrap_or_else(|| "https://github.com".into()),
             allowed: Allowed::parse(get("PAS_ALLOWED_USERS").as_deref()),
             writes_per_hour: get("PAS_WRITES_PER_HOUR")
                 .map(|v| {
@@ -267,64 +261,67 @@ impl Config {
         if cfg.dev_login && backend != BackendKind::Memory {
             return Err("PAS_DEV_LOGIN=1 is only allowed with PAS_BACKEND=memory".into());
         }
-
         if backend == BackendKind::GitHub {
-            let oauth_client_id = get("GITHUB_OAUTH_CLIENT_ID");
-            let oauth_client_secret = get("GITHUB_OAUTH_CLIENT_SECRET");
-            if oauth_client_id.is_some() != oauth_client_secret.is_some() {
-                return Err(
-                    "GITHUB_OAUTH_CLIENT_ID and GITHUB_OAUTH_CLIENT_SECRET must both be set".into(),
-                );
-            }
-
-            cfg.github = if get("GITHUB_APP_ID").is_some() {
-                // An App registered by hand (optionally paired with a classic OAuth App for 1-click setup).
-                let private_key_pem = match get("GITHUB_APP_PRIVATE_KEY_FILE") {
-                    Some(path) => std::fs::read_to_string(&path)
-                        .map_err(|e| format!("reading GITHUB_APP_PRIVATE_KEY_FILE {path}: {e}"))?,
-                    None => need("GITHUB_APP_PRIVATE_KEY")?.replace("\\n", "\n"),
-                };
-                Some(GitHubConfig {
-                    app_id: need("GITHUB_APP_ID")?,
-                    app_slug: need("GITHUB_APP_SLUG")?,
-                    private_key_pem,
-                    client_id: need("GITHUB_CLIENT_ID")?,
-                    client_secret: need("GITHUB_CLIENT_SECRET")?,
-                    webhook_secret: need("GITHUB_WEBHOOK_SECRET")?,
-                    oauth_client_id,
-                    oauth_client_secret,
-                    api_url: cfg.github_api_url.clone(),
-                    web_url: cfg.github_web_url.clone(),
-                })
-            } else if oauth_client_id.is_some() {
-                // Pure 1-click OAuth App mode: no GitHub App or PEM key required.
-                Some(GitHubConfig {
-                    app_id: String::new(),
-                    app_slug: String::new(),
-                    private_key_pem: String::new(),
-                    client_id: String::new(),
-                    client_secret: String::new(),
-                    webhook_secret: get("GITHUB_WEBHOOK_SECRET").unwrap_or_default(),
-                    oauth_client_id,
-                    oauth_client_secret,
-                    api_url: cfg.github_api_url.clone(),
-                    web_url: cfg.github_web_url.clone(),
-                })
-            } else {
-                // An App created by first-run setup, saved in the data dir.
-                let path = app_credentials_path(&cfg.data_dir);
-                match std::fs::read(&path) {
-                    Ok(bytes) => {
-                        let c: AppCredentials = serde_json::from_slice(&bytes)
-                            .map_err(|e| format!("reading {}: {e}", path.display()))?;
-                        Some(cfg.github_from_credentials(&c))
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(format!("reading {}: {e}", path.display())),
-                }
-            };
+            cfg.github = load_github_config(&cfg, get)?;
         }
         Ok(cfg)
+    }
+}
+
+fn load_github_config(
+    cfg: &Config,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<GitHubConfig>, String> {
+    let need = |k: &str| get(k).ok_or_else(|| format!("{k} must be set"));
+    let oauth_client_id = get("GITHUB_OAUTH_CLIENT_ID");
+    let oauth_client_secret = get("GITHUB_OAUTH_CLIENT_SECRET");
+    if oauth_client_id.is_some() != oauth_client_secret.is_some() {
+        return Err(
+            "GITHUB_OAUTH_CLIENT_ID and GITHUB_OAUTH_CLIENT_SECRET must both be set".into(),
+        );
+    }
+    if get("GITHUB_APP_ID").is_some() {
+        let private_key_pem = match get("GITHUB_APP_PRIVATE_KEY_FILE") {
+            Some(path) => std::fs::read_to_string(&path)
+                .map_err(|e| format!("reading GITHUB_APP_PRIVATE_KEY_FILE {path}: {e}"))?,
+            None => need("GITHUB_APP_PRIVATE_KEY")?.replace("\\n", "\n"),
+        };
+        return Ok(Some(GitHubConfig {
+            app_id: need("GITHUB_APP_ID")?,
+            app_slug: need("GITHUB_APP_SLUG")?,
+            private_key_pem,
+            client_id: need("GITHUB_CLIENT_ID")?,
+            client_secret: need("GITHUB_CLIENT_SECRET")?,
+            webhook_secret: need("GITHUB_WEBHOOK_SECRET")?,
+            oauth_client_id,
+            oauth_client_secret,
+            api_url: cfg.github_api_url.clone(),
+            web_url: cfg.github_web_url.clone(),
+        }));
+    }
+    if oauth_client_id.is_some() {
+        return Ok(Some(GitHubConfig {
+            app_id: String::new(),
+            app_slug: String::new(),
+            private_key_pem: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            webhook_secret: get("GITHUB_WEBHOOK_SECRET").unwrap_or_default(),
+            oauth_client_id,
+            oauth_client_secret,
+            api_url: cfg.github_api_url.clone(),
+            web_url: cfg.github_web_url.clone(),
+        }));
+    }
+    let path = app_credentials_path(&cfg.data_dir);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let c: AppCredentials = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("reading {}: {e}", path.display()))?;
+            Ok(Some(cfg.github_from_credentials(&c)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("reading {}: {e}", path.display())),
     }
 }
 

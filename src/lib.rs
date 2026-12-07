@@ -15,6 +15,7 @@ pub mod policy;
 pub mod prompts;
 pub mod repo;
 pub mod review;
+pub mod runtime;
 pub mod secrets;
 pub mod state;
 pub mod store;
@@ -38,10 +39,7 @@ use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 
 pub fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    runtime::Clock::now(&runtime::SystemClock)
 }
 
 async fn healthz(State(st): State<Shared>) -> axum::Json<serde_json::Value> {
@@ -53,7 +51,7 @@ async fn healthz(State(st): State<Shared>) -> axum::Json<serde_json::Value> {
     }))
 }
 
-pub fn router(st: Shared) -> Router {
+fn agent_routes() -> Router<Shared> {
     // Writes may carry binaries up to MAX_BINARY_BYTES; everything else keeps a small limit.
     let fs_routes = get(fs::get)
         .put(fs::put)
@@ -61,9 +59,6 @@ pub fn router(st: Shared) -> Router {
         .post(fs::post)
         .layer(DefaultBodyLimit::max(types::MAX_BINARY_BYTES + 64 * 1024));
     Router::new()
-        .route("/", get(admin::home))
-        .route("/healthz", get(healthz))
-        // agents
         .route("/fs", get(fs::get))
         .route("/fs/", get(fs::get))
         .route("/fs/{*path}", fs_routes)
@@ -84,7 +79,12 @@ pub fn router(st: Shared) -> Router {
         .route("/prompts/import", get(prompts::import_route))
         .route("/login", get(login::login_form).post(login::login))
         .route("/logout", post(login::logout))
-        // admin
+}
+
+fn admin_routes() -> Router<Shared> {
+    Router::new()
+        .route("/", get(admin::home))
+        .route("/healthz", get(healthz))
         .route("/auth/github", get(admin::github_start))
         .route("/auth/github/callback", get(admin::github_callback))
         .route("/auth/dev", get(admin::dev_login))
@@ -106,6 +106,11 @@ pub fn router(st: Shared) -> Router {
         .route("/reviews/{id}/reject", post(review::reject))
         .route("/audit", get(admin::audit))
         .route("/webhooks/github", post(webhooks::github))
+}
+
+pub fn router(st: Shared) -> Router {
+    admin_routes()
+        .merge(agent_routes())
         .layer(DefaultBodyLimit::max(300 * 1024))
         // A handler panic becomes a normal 500 instead of a dropped connection.
         .layer(CatchPanicLayer::custom(

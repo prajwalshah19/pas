@@ -3,7 +3,7 @@
 
 use crate::auth::{AGENT_SESSION_TTL, Principal};
 use crate::crypto::verify_password;
-use crate::error::{ApiError, ApiResult};
+use crate::error::ApiResult;
 use crate::state::Shared;
 use crate::types::{AgentName, OrgSlug};
 use crate::views;
@@ -37,6 +37,12 @@ fn login_error(msg: &str) -> Response {
         .into_response()
 }
 
+async fn fail_login(st: &Shared, user_key: &str, ip_key: &str) -> ApiResult<Response> {
+    st.store.record_failure(user_key, LOGIN_WINDOW).await?;
+    st.store.record_failure(ip_key, LOGIN_WINDOW).await?;
+    Ok(login_error("Wrong username or password."))
+}
+
 pub async fn login(
     State(st): State<Shared>,
     headers: HeaderMap,
@@ -60,24 +66,14 @@ pub async fn login(
         ));
     }
 
-    let generic = "Wrong username or password.";
-    let fail = |st: Shared| {
-        let (u, i) = (user_key.clone(), ip_key.clone());
-        async move {
-            st.store.record_failure(&u, LOGIN_WINDOW).await?;
-            st.store.record_failure(&i, LOGIN_WINDOW).await?;
-            Ok::<_, ApiError>(login_error(generic))
-        }
-    };
-
     let Some((name, slug)) = username.split_once('@') else {
-        return fail(st.clone()).await;
+        return fail_login(&st, &user_key, &ip_key).await;
     };
     let (Ok(name), Ok(slug)) = (AgentName::parse(name), OrgSlug::parse(slug)) else {
-        return fail(st.clone()).await;
+        return fail_login(&st, &user_key, &ip_key).await;
     };
     let Some(org) = st.store.org_by_slug(slug.as_str()).await? else {
-        return fail(st.clone()).await;
+        return fail_login(&st, &user_key, &ip_key).await;
     };
     let agent = st.store.agent_by_name(&org.id, name.as_str()).await?;
     let Some(agent) = agent.filter(|a| a.revoked_at.is_none()) else {
@@ -86,13 +82,13 @@ pub async fn login(
             &f.password,
             "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo",
         );
-        return fail(st.clone()).await;
+        return fail_login(&st, &user_key, &ip_key).await;
     };
     let Some(hash) = &agent.password_hash else {
-        return fail(st.clone()).await;
+        return fail_login(&st, &user_key, &ip_key).await;
     };
     if !verify_password(&f.password, hash) {
-        return fail(st.clone()).await;
+        return fail_login(&st, &user_key, &ip_key).await;
     }
 
     st.store.clear_failures(&user_key).await?;

@@ -1,15 +1,20 @@
 //! SQLite access. Identity data only (orgs, agents, sessions, codes, audit).
 
 use crate::crypto::{new_id, sha256};
-use crate::now;
 use crate::repo::RepoRef;
+use crate::runtime::{Clock, SystemClock};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{FromRow, SqlitePool};
 use std::str::FromStr;
+use std::sync::Arc;
+
+/// How long a `committing` review lease remains valid before recovery reclaims it.
+pub const COMMIT_LEASE_SECS: i64 = 120;
 
 #[derive(Clone)]
 pub struct Store {
     pub pool: SqlitePool,
+    clock: Arc<dyn Clock>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -109,6 +114,71 @@ pub struct AuditRow {
     pub at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewStatus {
+    Pending,
+    Committing,
+    Approved,
+    Rejected,
+}
+
+impl ReviewStatus {
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "pending" => Self::Pending,
+            "committing" => Self::Committing,
+            "approved" => Self::Approved,
+            "rejected" => Self::Rejected,
+            other => {
+                tracing::error!(status = other, "unknown review status in database");
+                Self::Pending
+            }
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Committing => "committing",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+        }
+    }
+
+    pub fn can_transition_to(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Pending, Self::Committing)
+                | (Self::Pending, Self::Rejected)
+                | (Self::Committing, Self::Pending)
+                | (Self::Committing, Self::Approved)
+                | (Self::Committing, Self::Rejected)
+                | (Self::Committing, Self::Committing)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewOp {
+    Create,
+    Modify,
+    Delete,
+    MoveTo,
+    MoveFrom,
+}
+
+impl ReviewOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Modify => "modify",
+            Self::Delete => "delete",
+            Self::MoveTo => "move_to",
+            Self::MoveFrom => "move_from",
+        }
+    }
+}
+
 #[derive(Debug, Clone, FromRow)]
 pub struct Review {
     pub id: String,
@@ -128,6 +198,7 @@ pub struct Review {
     pub bulk_destructive: i64,
     pub proposer_reason: Option<String>,
     pub created_at: i64,
+    pub committing_at: Option<i64>,
     pub decided_at: Option<i64>,
     pub decided_by: Option<String>,
     pub commit_sha: Option<String>,
@@ -135,24 +206,29 @@ pub struct Review {
 }
 
 impl Review {
+    pub fn status_enum(&self) -> ReviewStatus {
+        ReviewStatus::parse(&self.status)
+    }
+
     pub fn reason_list(&self) -> Vec<String> {
         serde_json::from_str(&self.reasons).unwrap_or_default()
     }
 
     pub fn is_timed_out(&self, current_time: i64) -> bool {
-        (self.status == "pending" || self.status == "committing")
-            && current_time - self.created_at >= crate::policy::REVIEW_TIMEOUT_SECS
+        matches!(
+            self.status_enum(),
+            ReviewStatus::Pending | ReviewStatus::Committing
+        ) && current_time.saturating_sub(self.created_at) >= crate::policy::REVIEW_TIMEOUT_SECS
     }
 
     pub fn external_status(&self, current_time: i64) -> &'static str {
         if self.is_timed_out(current_time) {
             "timed_out"
         } else {
-            match self.status.as_str() {
-                "committing" => "pending",
-                "approved" => "approved",
-                "rejected" => "rejected",
-                _ => "pending",
+            match self.status_enum() {
+                ReviewStatus::Pending | ReviewStatus::Committing => "pending",
+                ReviewStatus::Approved => "approved",
+                ReviewStatus::Rejected => "rejected",
             }
         }
     }
@@ -220,6 +296,10 @@ pub struct NewSession {
 
 impl Store {
     pub async fn connect(url: &str) -> Result<Self, sqlx::Error> {
+        Self::connect_with_clock(url, Arc::new(SystemClock)).await
+    }
+
+    pub async fn connect_with_clock(url: &str, clock: Arc<dyn Clock>) -> Result<Self, sqlx::Error> {
         let opts = SqliteConnectOptions::from_str(url)?
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
@@ -247,7 +327,16 @@ impl Store {
             .max_connections(8)
             .connect_with(opts.foreign_keys(true))
             .await?;
-        Ok(Store { pool })
+        let store = Store { pool, clock };
+        let recovered = store.recover_stuck_reviews().await?;
+        if recovered > 0 {
+            tracing::warn!(recovered, "recovered stuck committing reviews on startup");
+        }
+        Ok(store)
+    }
+
+    pub fn now(&self) -> i64 {
+        self.clock.now()
     }
 
     pub async fn ping(&self) -> bool {
@@ -299,10 +388,10 @@ impl Store {
             .bind(gh_id)
             .bind(gh_login)
             .bind(name)
-            .bind(now())
+            .bind(self.now())
             .execute(&self.pool)
             .await?;
-        Ok(self.org(&id).await?.expect("just inserted"))
+        self.org(&id).await?.ok_or(sqlx::Error::RowNotFound)
     }
 
     pub async fn set_installation(
@@ -384,10 +473,10 @@ impl Store {
             .bind(name)
             .bind(provider)
             .bind(password_hash)
-            .bind(now())
+            .bind(self.now())
             .execute(&self.pool)
             .await?;
-        Ok(self.agent(&id).await?.expect("just inserted"))
+        self.agent(&id).await?.ok_or(sqlx::Error::RowNotFound)
     }
 
     pub async fn agent(&self, id: &str) -> sqlx::Result<Option<Agent>> {
@@ -442,7 +531,7 @@ impl Store {
 
     /// Revokes the agent, its sessions, and its API keys in one transaction.
     pub async fn revoke_agent(&self, agent_id: &str) -> sqlx::Result<()> {
-        let t = now();
+        let t = self.now();
         let mut tx = self.pool.begin().await?;
         sqlx::query("update agents set revoked_at = ? where id = ? and revoked_at is null")
             .bind(t)
@@ -471,8 +560,8 @@ impl Store {
             .bind(&id)
             .bind(agent_id)
             .bind(sha256(secret.as_bytes()))
-            .bind(now() + ttl_secs)
-            .bind(now())
+            .bind(self.now() + ttl_secs)
+            .bind(self.now())
             .execute(&self.pool)
             .await?;
         Ok(format!("pas_{id}_{secret}"))
@@ -504,7 +593,7 @@ impl Store {
     ) -> sqlx::Result<NewSession> {
         let token = crate::crypto::random_token(32);
         let csrf = crate::crypto::random_token(16);
-        let t = now();
+        let t = self.now();
         sqlx::query("insert into sessions (id_hash, kind, subject_id, scope, sliding, csrf, expires_at, created_at, last_seen) values (?,?,?,?,?,?,?,?,?)")
             .bind(sha256(token.as_bytes()))
             .bind(kind)
@@ -528,7 +617,7 @@ impl Store {
             .fetch_optional(&self.pool)
             .await?;
         let Some(s) = s else { return Ok(None) };
-        let t = now();
+        let t = self.now();
         if s.expires_at <= t {
             sqlx::query("delete from sessions where id_hash = ?")
                 .bind(&hash)
@@ -565,7 +654,7 @@ impl Store {
         sqlx::query_as("select request, status, response from idempotency where agent_id = ? and key = ? and created_at > ?")
             .bind(agent_id)
             .bind(key)
-            .bind(now() - 86400)
+            .bind(self.now().saturating_sub(86400))
             .fetch_optional(&self.pool)
             .await
     }
@@ -584,7 +673,7 @@ impl Store {
             .bind(request)
             .bind(status)
             .bind(response)
-            .bind(now())
+            .bind(self.now())
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -596,7 +685,7 @@ impl Store {
         let w: Option<(i64,)> =
             sqlx::query_as("select writes from rate where agent_id = ? and window = ?")
                 .bind(agent_id)
-                .bind(now() / 3600)
+                .bind(self.now() / 3600)
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(w.map(|x| x.0).unwrap_or(0))
@@ -605,7 +694,7 @@ impl Store {
     pub async fn count_write(&self, agent_id: &str) -> sqlx::Result<()> {
         sqlx::query("insert into rate (agent_id, window, writes) values (?, ?, 1) on conflict (agent_id, window) do update set writes = writes + 1")
             .bind(agent_id)
-            .bind(now() / 3600)
+            .bind(self.now() / 3600)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -618,11 +707,13 @@ impl Store {
                 .bind(key)
                 .fetch_optional(&self.pool)
                 .await?;
-        Ok(matches!(row, Some((count, start)) if now() - start < window && count >= max))
+        Ok(
+            matches!(row, Some((count, start)) if self.now().saturating_sub(start) < window && count >= max),
+        )
     }
 
     pub async fn record_failure(&self, key: &str, window: i64) -> sqlx::Result<()> {
-        let t = now();
+        let t = self.now();
         sqlx::query(
             "insert into login_failures (key, count, window_start) values (?, 1, ?)
              on conflict (key) do update set
@@ -667,7 +758,7 @@ impl Store {
             .bind(path)
             .bind(status as i64)
             .bind(cursor)
-            .bind(now())
+            .bind(self.now())
             .execute(&self.pool)
             .await;
         if let Err(e) = r {
@@ -714,9 +805,13 @@ impl Store {
     /// Writes a consistent copy with `VACUUM INTO` and keeps the newest `keep` copies.
     pub async fn backup(&self, dir: &str, keep: usize) -> Result<String, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let stamp = crate::views::fmt_time(now()).replace([' ', ':'], "-");
+        let stamp = crate::views::fmt_time(self.now()).replace([' ', ':'], "-");
         let path = format!("{}/pas-{stamp}.db", dir.trim_end_matches('/'));
-        let _ = std::fs::remove_file(&path);
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("removing existing backup {path}: {e}"));
+        }
         sqlx::query("vacuum into ?")
             .bind(&path)
             .execute(&self.pool)
@@ -734,34 +829,40 @@ impl Store {
             .collect();
         files.sort();
         while files.len() > keep {
-            let _ = std::fs::remove_file(files.remove(0));
+            let old = files.remove(0);
+            if let Err(e) = std::fs::remove_file(&old)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(path = %old.display(), error = %e, "could not prune old backup");
+            }
         }
         Ok(path)
     }
 
-    /// Daily cleanup of expired rows.
+    /// Periodic cleanup of expired rows and stuck committing review leases.
     pub async fn purge(&self) -> sqlx::Result<()> {
-        let t = now();
+        let t = self.now();
         sqlx::query("delete from sessions where expires_at <= ?")
             .bind(t)
             .execute(&self.pool)
             .await?;
         sqlx::query("delete from device_codes where expires_at <= ?")
-            .bind(t - 86400)
+            .bind(t.saturating_sub(86400))
             .execute(&self.pool)
             .await?;
         sqlx::query("delete from idempotency where created_at <= ?")
-            .bind(t - 86400)
+            .bind(t.saturating_sub(86400))
             .execute(&self.pool)
             .await?;
         sqlx::query("delete from rate where window < ?")
-            .bind(t / 3600 - 48)
+            .bind((t / 3600).saturating_sub(48))
             .execute(&self.pool)
             .await?;
         sqlx::query("delete from login_failures where window_start <= ?")
-            .bind(t - 86400)
+            .bind(t.saturating_sub(86400))
             .execute(&self.pool)
             .await?;
+        let _recovered = self.recover_stuck_reviews().await?;
         Ok(())
     }
 
@@ -788,7 +889,7 @@ impl Store {
         items: &[NewReviewItem],
     ) -> sqlx::Result<Review> {
         let id = new_id("rev");
-        let t = now();
+        let t = self.now();
         let reasons_json = serde_json::to_string(r.reasons).unwrap_or_else(|_| "[]".into());
         let mut tx = self.pool.begin().await?;
         sqlx::query(
@@ -832,7 +933,7 @@ impl Store {
             .await?;
         }
         tx.commit().await?;
-        Ok(self.review(&id).await?.expect("just inserted"))
+        self.review(&id).await?.ok_or(sqlx::Error::RowNotFound)
     }
 
     pub async fn review(&self, id: &str) -> sqlx::Result<Option<Review>> {
@@ -891,7 +992,9 @@ impl Store {
 
     /// Pending reviews that exceeded the 24h peer-review window (surfaced passively to the owner).
     pub async fn timed_out_review_count(&self, org_id: &str) -> sqlx::Result<i64> {
-        let cutoff = now() - crate::policy::REVIEW_TIMEOUT_SECS;
+        let cutoff = self
+            .now()
+            .saturating_sub(crate::policy::REVIEW_TIMEOUT_SECS);
         let row: (i64,) = sqlx::query_as(
             "select count(*) from reviews where org_id = ? and status = 'pending' and created_at <= ?",
         )
@@ -932,7 +1035,7 @@ impl Store {
         .bind(agent_provider)
         .bind(decision)
         .bind(reason)
-        .bind(now())
+        .bind(self.now())
         .execute(&self.pool)
         .await;
         match r {
@@ -949,14 +1052,34 @@ impl Store {
             .await
     }
 
-    /// Atomically claim a pending review for commit (`pending` -> `committing`).
-    /// Returns false if another request already claimed, approved, or rejected it.
-    pub async fn claim_review_for_commit(&self, id: &str, org_id: &str) -> sqlx::Result<bool> {
+    /// Reclaim any review stuck in `committing` past `COMMIT_LEASE_SECS` (e.g. after a crash).
+    pub async fn recover_stuck_reviews(&self) -> sqlx::Result<u64> {
+        let cutoff = self.now().saturating_sub(COMMIT_LEASE_SECS);
         let r = sqlx::query(
-            "update reviews set status = 'committing' where id = ? and org_id = ? and status = 'pending'",
+            "update reviews set status = 'pending', committing_at = null \
+             where status = 'committing' and coalesce(committing_at, 0) <= ?",
         )
+        .bind(cutoff)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected())
+    }
+
+    /// Atomically claim a pending review for commit (`pending` -> `committing`), or reclaim an
+    /// expired `committing` lease. Returns false if another live request already holds it or it
+    /// was decided.
+    pub async fn claim_review_for_commit(&self, id: &str, org_id: &str) -> sqlx::Result<bool> {
+        let t = self.now();
+        let expired = t.saturating_sub(COMMIT_LEASE_SECS);
+        let r = sqlx::query(
+            "update reviews set status = 'committing', committing_at = ? \
+             where id = ? and org_id = ? \
+               and (status = 'pending' or (status = 'committing' and coalesce(committing_at, 0) <= ?))",
+        )
+        .bind(t)
         .bind(id)
         .bind(org_id)
+        .bind(expired)
         .execute(&self.pool)
         .await?;
         Ok(r.rows_affected() == 1)
@@ -965,7 +1088,8 @@ impl Store {
     /// Restore a claimed review back to `pending` when commit failed before landing.
     pub async fn release_review_claim(&self, id: &str, org_id: &str) -> sqlx::Result<()> {
         sqlx::query(
-            "update reviews set status = 'pending' where id = ? and org_id = ? and status = 'committing'",
+            "update reviews set status = 'pending', committing_at = null \
+             where id = ? and org_id = ? and status = 'committing'",
         )
         .bind(id)
         .bind(org_id)
@@ -982,10 +1106,10 @@ impl Store {
         decided_by: &str,
     ) -> sqlx::Result<bool> {
         let r = sqlx::query(
-            "update reviews set status = 'approved', decided_at = ?, decided_by = ?, commit_sha = ? \
+            "update reviews set status = 'approved', committing_at = null, decided_at = ?, decided_by = ?, commit_sha = ? \
              where id = ? and org_id = ? and status = 'committing'",
         )
-        .bind(now())
+        .bind(self.now())
         .bind(decided_by)
         .bind(commit_sha)
         .bind(id)
@@ -1003,10 +1127,10 @@ impl Store {
         note: Option<&str>,
     ) -> sqlx::Result<bool> {
         let r = sqlx::query(
-            "update reviews set status = 'rejected', decided_at = ?, decided_by = ?, decision_note = ? \
+            "update reviews set status = 'rejected', committing_at = null, decided_at = ?, decided_by = ?, decision_note = ? \
              where id = ? and org_id = ? and status = 'pending'",
         )
-        .bind(now())
+        .bind(self.now())
         .bind(decided_by)
         .bind(note)
         .bind(id)
@@ -1025,10 +1149,10 @@ impl Store {
         note: Option<&str>,
     ) -> sqlx::Result<bool> {
         let r = sqlx::query(
-            "update reviews set status = 'rejected', decided_at = ?, decided_by = ?, decision_note = ? \
+            "update reviews set status = 'rejected', committing_at = null, decided_at = ?, decided_by = ?, decision_note = ? \
              where id = ? and org_id = ? and status = 'committing'",
         )
-        .bind(now())
+        .bind(self.now())
         .bind(decided_by)
         .bind(note)
         .bind(id)
@@ -1062,7 +1186,7 @@ impl Store {
         .bind(actor)
         .bind(source)
         .bind(review_id)
-        .bind(now())
+        .bind(self.now())
         .execute(&self.pool)
         .await;
         if let Err(e) = r {

@@ -1,6 +1,8 @@
 //! PAS_ALLOWED_USERS gates GitHub sign-in: a login not on the list is refused with a page,
 //! and no org is created for it.
 
+#![allow(clippy::unwrap_used, clippy::too_many_lines)]
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;

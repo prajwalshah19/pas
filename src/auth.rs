@@ -125,7 +125,7 @@ async fn api_key_principal(st: &Shared, rest: &str) -> Result<Principal, ApiErro
     if key.revoked_at.is_some() {
         return Err(ApiError::Forbidden("this API key was revoked".into()));
     }
-    if key.expires_at <= crate::now() {
+    if key.expires_at <= st.now() {
         return Err(ApiError::Unauthorized);
     }
     agent_principal(st, &key.agent_id, None).await
