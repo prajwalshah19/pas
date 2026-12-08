@@ -31,7 +31,7 @@ pub async fn home(State(st): State<Shared>, jar: CookieJar) -> ApiResult<Respons
         let agents = st.store.agents(&org.id).await?;
         let recent = st.store.audit_rows(&org.id, None, None, 20).await?;
         let timed_out_reviews = st.store.timed_out_review_count(&org.id).await.unwrap_or(0);
-        let head = match org.repo_with_key(&st.cfg.secret_key) {
+        let head = match org.repo() {
             Some(r) => st.backend.head(&r, false).await.ok(),
             None => None,
         };
@@ -135,37 +135,6 @@ async fn seed_connected_repo(
     format!("Connected {}.", r.full_name)
 }
 
-async fn connect_oauth_repo(
-    st: &Shared,
-    gh: &crate::repo::github::GitHub,
-    org: &crate::store::Org,
-    login: &str,
-    token: &str,
-) -> ApiResult<String> {
-    let enc_tok = crate::crypto::encrypt(&st.cfg.secret_key, token.as_bytes());
-    if org.repo_id.is_some() {
-        st.store.set_oauth_token(&org.id, &enc_tok).await?;
-        return Ok("Signed in.".into());
-    }
-    let repo = gh
-        .ensure_memory_repo(token, login)
-        .await
-        .map_err(ApiError::internal)?;
-    st.store
-        .set_oauth_repo(&org.id, repo.id, &repo.full_name, &enc_tok)
-        .await?;
-    st.store
-        .audit(&org.id, "owner", "setup", Some(&repo.full_name), 200, None)
-        .await;
-    let r = RepoRef {
-        installation_id: 0,
-        repo_id: repo.id,
-        full_name: repo.full_name,
-        oauth_token: Some(token.to_owned()),
-    };
-    Ok(seed_connected_repo(st, org, &r, "").await)
-}
-
 async fn connect_app_installation(
     st: &Shared,
     gh: &crate::repo::github::GitHub,
@@ -201,7 +170,6 @@ async fn connect_app_installation(
         installation_id,
         repo_id: repo.id,
         full_name: repo.full_name.clone(),
-        oauth_token: None,
     };
     let note = seed_connected_repo(
         st,
@@ -246,9 +214,7 @@ pub async fn github_callback(
         )));
     }
     let org = find_or_create_org(&st, &user).await?;
-    let note = if gh.config().is_oauth_one_click() {
-        connect_oauth_repo(&st, &gh, &org, &user.login, &token).await?
-    } else if let Ok(installation_id) = inst.parse::<i64>() {
+    let note = if let Ok(installation_id) = inst.parse::<i64>() {
         match connect_app_installation(&st, &gh, &org, &token, installation_id).await? {
             Ok(n) => n,
             Err(resp) => return Ok(resp),
@@ -465,7 +431,7 @@ pub async fn dev_login(State(st): State<Shared>, jar: CookieJar) -> ApiResult<Re
 
 pub async fn setup(State(st): State<Shared>, Admin(p): Admin) -> ApiResult<Html<String>> {
     let (template_url, install_url) = match st.github() {
-        Some(gh) if gh.config().has_app() && !gh.config().is_oauth_one_click() => {
+        Some(gh) => {
             let cfg = gh.config();
             let login = urlencoding::encode(&p.org.admin_gh_login);
             let url = format!(
@@ -474,7 +440,7 @@ pub async fn setup(State(st): State<Shared>, Admin(p): Admin) -> ApiResult<Html<
             );
             (Some(url), Some(gh.install_url()))
         }
-        _ => (None, None),
+        None => (None, None),
     };
     Ok(Html(
         views::setup(views::SetupView {

@@ -56,7 +56,7 @@ async fn setup(writes_per_hour: i64) -> T {
         data_dir: std::env::temp_dir(),
         github_api_url: "https://api.github.com".into(),
         github_web_url: "https://github.com".into(),
-        allowed: pas::config::Allowed::Anyone,
+        allowed: pas::config::Allowed::Open,
         writes_per_hour,
         dev_login: true,
     };

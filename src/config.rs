@@ -23,23 +23,8 @@ pub struct GitHubConfig {
     pub client_id: String,
     pub client_secret: String,
     pub webhook_secret: String,
-    /// Classic GitHub OAuth App (`scope=repo`) for true 1-click sign-in + auto-creating the
-    /// user's private `pas-memory` repo. When set, sign-in uses this OAuth App while any
-    /// existing GitHub App installation tokens continue to work alongside it.
-    pub oauth_client_id: Option<String>,
-    pub oauth_client_secret: Option<String>,
     pub api_url: String,
     pub web_url: String,
-}
-
-impl GitHubConfig {
-    pub fn is_oauth_one_click(&self) -> bool {
-        self.oauth_client_id.is_some() && self.oauth_client_secret.is_some()
-    }
-
-    pub fn has_app(&self) -> bool {
-        !self.app_id.is_empty() && !self.private_key_pem.is_empty()
-    }
 }
 
 /// A GitHub App's credentials as saved by the first-run setup (the fields of GitHub's
@@ -57,10 +42,9 @@ pub struct AppCredentials {
 /// Who may sign in as an admin (and so create an org on this instance).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Allowed {
-    /// `PAS_ALLOWED_USERS` unset: any GitHub user. Fine for a shared instance; a personal
-    /// instance should set the list.
-    Anyone,
-    /// `PAS_ALLOWED_USERS=*`: explicitly open.
+    /// `PAS_ALLOWED_USERS` unset or empty: fail closed (nobody may sign in).
+    Nobody,
+    /// `PAS_ALLOWED_USERS=*`: explicitly open to any GitHub user.
     Open,
     /// Lowercased GitHub logins.
     Users(Vec<String>),
@@ -69,20 +53,27 @@ pub enum Allowed {
 impl Allowed {
     pub fn parse(v: Option<&str>) -> Self {
         match v.map(str::trim) {
-            None | Some("") => Allowed::Anyone,
+            None | Some("") => Allowed::Nobody,
             Some("*") => Allowed::Open,
-            Some(list) => Allowed::Users(
-                list.split([',', ' '])
+            Some(list) => {
+                let users: Vec<String> = list
+                    .split([',', ' '])
                     .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
                     .filter(|s| !s.is_empty())
-                    .collect(),
-            ),
+                    .collect();
+                if users.is_empty() {
+                    Allowed::Nobody
+                } else {
+                    Allowed::Users(users)
+                }
+            }
         }
     }
 
     pub fn permits(&self, login: &str) -> bool {
         match self {
-            Allowed::Anyone | Allowed::Open => true,
+            Allowed::Nobody => false,
+            Allowed::Open => true,
             Allowed::Users(u) => u.iter().any(|x| x.eq_ignore_ascii_case(login)),
         }
     }
@@ -151,7 +142,7 @@ fn decode_key(b64: &str, what: &str) -> Result<[u8; 32], String> {
 }
 
 /// `PAS_SECRET_KEY`, else `PAS_SECRET_KEY_FILE`, else `<data dir>/secret.key`, generated on
-/// first start. Keep it with the database: it encrypts stored TOTP secrets.
+/// first start. Keep it with the database.
 fn secret_key(get: &dyn Fn(&str) -> Option<String>, data_dir: &Path) -> Result<[u8; 32], String> {
     if let Some(v) = get("PAS_SECRET_KEY") {
         return decode_key(&v, "PAS_SECRET_KEY");
@@ -202,8 +193,6 @@ impl Config {
             client_id: c.client_id.clone(),
             client_secret: c.client_secret.clone(),
             webhook_secret: c.webhook_secret.clone(),
-            oauth_client_id: None,
-            oauth_client_secret: None,
             api_url: self.github_api_url.clone(),
             web_url: self.github_web_url.clone(),
         }
@@ -262,57 +251,13 @@ impl Config {
             return Err("PAS_DEV_LOGIN=1 is only allowed with PAS_BACKEND=memory".into());
         }
         if backend == BackendKind::GitHub {
-            cfg.github = load_github_config(&cfg, get)?;
+            cfg.github = load_github_config(&cfg)?;
         }
         Ok(cfg)
     }
 }
 
-fn load_github_config(
-    cfg: &Config,
-    get: &dyn Fn(&str) -> Option<String>,
-) -> Result<Option<GitHubConfig>, String> {
-    let need = |k: &str| get(k).ok_or_else(|| format!("{k} must be set"));
-    let oauth_client_id = get("GITHUB_OAUTH_CLIENT_ID");
-    let oauth_client_secret = get("GITHUB_OAUTH_CLIENT_SECRET");
-    if oauth_client_id.is_some() != oauth_client_secret.is_some() {
-        return Err(
-            "GITHUB_OAUTH_CLIENT_ID and GITHUB_OAUTH_CLIENT_SECRET must both be set".into(),
-        );
-    }
-    if get("GITHUB_APP_ID").is_some() {
-        let private_key_pem = match get("GITHUB_APP_PRIVATE_KEY_FILE") {
-            Some(path) => std::fs::read_to_string(&path)
-                .map_err(|e| format!("reading GITHUB_APP_PRIVATE_KEY_FILE {path}: {e}"))?,
-            None => need("GITHUB_APP_PRIVATE_KEY")?.replace("\\n", "\n"),
-        };
-        return Ok(Some(GitHubConfig {
-            app_id: need("GITHUB_APP_ID")?,
-            app_slug: need("GITHUB_APP_SLUG")?,
-            private_key_pem,
-            client_id: need("GITHUB_CLIENT_ID")?,
-            client_secret: need("GITHUB_CLIENT_SECRET")?,
-            webhook_secret: need("GITHUB_WEBHOOK_SECRET")?,
-            oauth_client_id,
-            oauth_client_secret,
-            api_url: cfg.github_api_url.clone(),
-            web_url: cfg.github_web_url.clone(),
-        }));
-    }
-    if oauth_client_id.is_some() {
-        return Ok(Some(GitHubConfig {
-            app_id: String::new(),
-            app_slug: String::new(),
-            private_key_pem: String::new(),
-            client_id: String::new(),
-            client_secret: String::new(),
-            webhook_secret: get("GITHUB_WEBHOOK_SECRET").unwrap_or_default(),
-            oauth_client_id,
-            oauth_client_secret,
-            api_url: cfg.github_api_url.clone(),
-            web_url: cfg.github_web_url.clone(),
-        }));
-    }
+fn load_github_config(cfg: &Config) -> Result<Option<GitHubConfig>, String> {
     let path = app_credentials_path(&cfg.data_dir);
     match std::fs::read(&path) {
         Ok(bytes) => {
@@ -352,12 +297,15 @@ mod tests {
 
     #[test]
     fn allowed_users() {
-        assert_eq!(Allowed::parse(None), Allowed::Anyone);
+        assert_eq!(Allowed::parse(None), Allowed::Nobody);
+        assert_eq!(Allowed::parse(Some("")), Allowed::Nobody);
+        assert!(!Allowed::Nobody.permits("anyone"));
         assert_eq!(Allowed::parse(Some("*")), Allowed::Open);
+        assert!(Allowed::Open.permits("anyone"));
         let a = Allowed::parse(Some("Alice, @bob"));
         assert!(a.permits("alice") && a.permits("BOB") && !a.permits("eve"));
         assert!(a.is_list());
-        assert!(!Allowed::Open.is_list() && !Allowed::Anyone.is_list());
+        assert!(!Allowed::Open.is_list() && !Allowed::Nobody.is_list());
     }
 
     #[test]

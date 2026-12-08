@@ -34,9 +34,9 @@ fn build_backends(cfg: &Config) -> Result<Backends, String> {
                     "no GitHub App configured yet: open this URL to create one"
                 );
             }
-            if cfg.allowed == pas::config::Allowed::Anyone {
+            if cfg.allowed == pas::config::Allowed::Nobody {
                 tracing::warn!(
-                    "PAS_ALLOWED_USERS is unset: any GitHub user can sign in and create an org here"
+                    "PAS_ALLOWED_USERS is unset: no GitHub user can sign in until PAS_ALLOWED_USERS is set"
                 );
             }
             let slot = Arc::new(GitHubSlot::new(gh));

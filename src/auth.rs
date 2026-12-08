@@ -150,7 +150,7 @@ async fn session_principal(
                 .org(&s.subject_id)
                 .await?
                 .ok_or(ApiError::Unauthorized)?;
-            let repo_ref = org.repo_with_key(&st.cfg.secret_key);
+            let repo_ref = org.repo();
             Ok(Principal {
                 org,
                 repo_ref,
@@ -182,7 +182,7 @@ async fn agent_principal(
         .org(&agent.org_id)
         .await?
         .ok_or(ApiError::Unauthorized)?;
-    let repo_ref = org.repo_with_key(&st.cfg.secret_key);
+    let repo_ref = org.repo();
     Ok(Principal {
         org,
         repo_ref,

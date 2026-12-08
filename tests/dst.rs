@@ -219,7 +219,7 @@ impl Sim {
             github: None,
             github_api_url: String::new(),
             github_web_url: String::new(),
-            allowed: pas::config::Allowed::Anyone,
+            allowed: pas::config::Allowed::Open,
             writes_per_hour: 10_000,
             dev_login: true,
         };
@@ -244,7 +244,6 @@ impl Sim {
             installation_id: org.installation_id.unwrap(),
             repo_id: org.repo_id.unwrap(),
             full_name: org.repo_full_name.unwrap(),
-            oauth_token: None,
         };
 
         let head = inner_backend.head(&repo, true).await.unwrap();

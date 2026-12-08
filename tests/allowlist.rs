@@ -26,8 +26,6 @@ async fn instance(server: &MockServer, allowed: Allowed) -> Shared {
         client_id: "cid".into(),
         client_secret: "csecret".into(),
         webhook_secret: "whsec".into(),
-        oauth_client_id: None,
-        oauth_client_secret: None,
         api_url: server.uri(),
         web_url: server.uri(),
     };
@@ -108,17 +106,20 @@ async fn listed_login_signs_in_case_insensitively() {
 }
 
 #[tokio::test]
-async fn unset_or_star_keeps_sign_in_open() {
-    for allowed in [Allowed::Anyone, Allowed::Open] {
-        let server = mock_github("anyone").await;
-        let st = instance(&server, allowed).await;
-        let (s, body) = callback(&st).await;
-        assert!(
-            s == StatusCode::OK && body.contains("Signed in."),
-            "{s}: {body}"
-        );
-        assert!(st.store.org_by_admin(42).await.unwrap().is_some());
-    }
+async fn unset_fails_closed_and_star_keeps_sign_in_open() {
+    let server = mock_github("anyone").await;
+    let st_closed = instance(&server, Allowed::parse(None)).await;
+    let (s, body) = callback(&st_closed).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "unset must fail closed: {body}");
+    assert!(st_closed.store.org_by_admin(42).await.unwrap().is_none());
+
+    let st_open = instance(&server, Allowed::Open).await;
+    let (s, body) = callback(&st_open).await;
+    assert!(
+        s == StatusCode::OK && body.contains("Signed in."),
+        "{s}: {body}"
+    );
+    assert!(st_open.store.org_by_admin(42).await.unwrap().is_some());
 }
 
 #[tokio::test]
