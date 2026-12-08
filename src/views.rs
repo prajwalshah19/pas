@@ -136,7 +136,6 @@ pub struct EditView<'a> {
 }
 
 pub fn edit_form(v: EditView) -> Markup {
-    let idem = crate::crypto::random_token(12);
     page(
         &format!("Edit {}", v.path),
         Some(
@@ -150,17 +149,16 @@ pub fn edit_form(v: EditView) -> Markup {
         html! {
             h1 { "Edit " (v.path) }
             @if let Some(n) = v.notice { p class="note" { (n) } }
-            form method="post" action={ "/fs/" (v.path) } {
+            form method="post" action={ "/edit/" (v.path) } {
                 input type="hidden" name="_method" value="PUT";
                 input type="hidden" name="if_match" value=(v.if_match.unwrap_or(""));
                 input type="hidden" name="csrf" value=(v.csrf);
-                input type="hidden" name="idempotency_key" value=(idem);
                 p { label for="content" { "Full file content" } }
                 textarea id="content" name="content" rows="24" { (v.content) }
                 p { button type="submit" { "Save" } }
             }
             @if v.if_match.is_some() {
-                form method="post" action={ "/fs/" (v.path) } {
+                form method="post" action={ "/edit/" (v.path) } {
                     input type="hidden" name="_method" value="DELETE";
                     input type="hidden" name="if_match" value=(v.if_match.unwrap_or(""));
                     input type="hidden" name="csrf" value=(v.csrf);

@@ -73,10 +73,8 @@ The memory works like a filesystem. Every operation is one HTTP request; in a br
 | `ls dir/` | `GET /fs/dir/` | Names, sizes, and each file's `sha` |
 | `cat path` | `GET /fs/path` | Text files: the text, with `ETag: <sha>`. Binaries: a download of the exact bytes (`?format=json` gives size, sha, and links instead) |
 | download | `GET /fs/path?raw=1` | The exact bytes |
-| write | `PUT /fs/path` (body: the full file, text or binary) | Creates or replaces the file; `{"cursor", "sha", "masked": [{"kind", "line"}]}` |
-| `rm path` | `DELETE /fs/path` | Removes the file (it stays in git history) |
-| `mv a b` | `POST /fs/a?mv=b` | Moves or renames the file |
-| many at once | `POST /batch` (JSON, below) | Up to 100 files as one commit, all or nothing |
+| write | `PUT /fs/path` (body: the full file, text or binary; requires `If-Match: "<sha>"` for edits or `If-None-Match: *` for creates) | Creates or replaces the file; `{"cursor", "sha", "masked": [{"kind", "line"}]}` |
+| batch / `rm` / `mv` | `POST /batch` (JSON `{writes, deletes, moves}`, below) | Up to 100 files as one commit, all or nothing |
 | what changed | `GET /changes?since=<cursor>` | Changed paths and a new cursor (see below) |
 
 In a browser, use `{{PAS_URL}}/edit/<path>` to edit a text file: it shows the current text in a form. Saving an empty form doesn't delete; use the Delete button.
@@ -86,24 +84,26 @@ PAS={{PAS_URL}}
 curl -s $PAS/fs/people/ -H "Authorization: Bearer $PAS_KEY"
 curl -s $PAS/fs/people/mom.md -H "Authorization: Bearer $PAS_KEY" -D -        # note the ETag
 curl -s -X PUT $PAS/fs/people/mom.md -H "Authorization: Bearer $PAS_KEY" \
-     -H 'If-Match: "3b18e512"' -H 'Idempotency-Key: grok-2026-11-21-001' \
+     -H 'If-Match: "3b18e512"' \
      --data-binary @mom.md
 curl -s -X PUT $PAS/fs/sources/google-drive/career/transcript.pdf -H "Authorization: Bearer $PAS_KEY" \
+     -H 'If-None-Match: *' \
      --data-binary @transcript.pdf
 ```
 
-A write replaces the whole file, so `cat` it first, edit, then `PUT` the complete new content.
+A write replaces the whole file, so `cat` it first, edit, then `PUT` the complete new content with `If-Match: "<etag>"` (or `If-None-Match: *` when creating a new file).
 
-**Batch writes** (imports, multi-file updates) go in one commit: up to 100 files, at most 25 of them binary, 30 MB in total. Each write has `content` (text) or `content_base64` (binary), plus an optional `if_match`:
+**Batch writes, deletes, and moves** go in one commit via `POST /batch`: up to 100 items, at most 25 binary files, 30 MB in total. Each write has `content` (text) or `content_base64` (binary), plus either `if_match` (existing ETag) or `if_none_match: "*"` (new file):
 
 ```json
 { "message": "import career folder",
   "writes": [
-    { "path": "sources/google-drive/career/resume.tex", "content": "\\documentclass..." },
-    { "path": "sources/google-drive/career/transcript.pdf", "content_base64": "JVBERi0x..." },
-    { "path": "sources/google-drive/career/transcript.pdf.md", "content": "---\nid: ...\n---\n..." }
+    { "path": "sources/google-drive/career/resume.tex", "if_none_match": "*", "content": "\\documentclass..." },
+    { "path": "sources/google-drive/career/transcript.pdf", "if_none_match": "*", "content_base64": "JVBERi0x..." },
+    { "path": "sources/google-drive/career/transcript.pdf.md", "if_none_match": "*", "content": "---\nid: ...\n---\n..." }
   ],
-  "deletes": [ { "path": "projects/old.md", "if_match": "9f2c..." } ] }
+  "deletes": [ { "path": "projects/old.md", "if_match": "9f2c..." } ],
+  "moves": [ { "from": "projects/draft.md", "to": "projects/final.md", "if_match": "a1b2..." } ] }
 ```
 
 If any `if_match` is stale you get `412` with the list of conflicting files and nothing is written.
@@ -145,9 +145,9 @@ Re-read a file live, rather than trusting your memory of it, when it changes oft
 
 ## When two agents edit the same file
 
-Send `If-Match: <the ETag you got from cat>` on every `PUT`, `DELETE`, or move of a file that already exists. If someone changed the file since you read it, you get **`412 Precondition Failed`** with the current text. Redo your edit on top of that text and send it again, with the new ETag. Keep going until it succeeds; never give up silently.
+Every write requires a precondition: send `If-Match: "<the ETag you got from cat>"` when editing an existing file, or `If-None-Match: *` when creating a new file (missing both returns `428 Precondition Required`). If someone changed or created the file first, you get **`412 Precondition Failed`** with the current text. Redo your edit on top of that text and send it again with the new ETag. Keep going until it succeeds; never give up silently.
 
-Writes to different files never conflict. Send an `Idempotency-Key` (any unique string) with every write: if you resend after a timeout, the server won't apply it twice.
+Writes to different files never conflict.
 
 ## Errors
 
@@ -156,9 +156,10 @@ Writes to different files never conflict. Send an `Idempotency-Key` (any unique 
 | `401` | Not signed in | Sign in again |
 | `403` | Not allowed, or access revoked | Stop and tell {{OWNER_NAME}} |
 | `404` | No such file | Check the path with `ls` |
-| `412` | File changed since you read it | `cat`, redo your edit, retry |
+| `412` | File changed or already exists | `cat`, redo your edit, retry |
 | `413` | File too large | Split text files; binaries over 10 MB can't be stored |
 | `422` | Bad path or request | Fix the path or the request body |
+| `428` | Missing `If-Match` / `If-None-Match: *` | Send `If-Match` (edit) or `If-None-Match: *` (create) |
 | `429` | Too many requests | Wait for `Retry-After` seconds |
 | `503` | Server or GitHub busy | Wait for `Retry-After` and retry |
 

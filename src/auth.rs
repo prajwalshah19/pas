@@ -51,7 +51,7 @@ impl Principal {
         }
     }
 
-    /// Key for rate limits and idempotency.
+    /// Key for rate limits.
     pub fn subject_id(&self) -> &str {
         match &self.who {
             Who::Owner => &self.org.id,

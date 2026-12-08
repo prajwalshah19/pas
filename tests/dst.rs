@@ -355,6 +355,15 @@ impl Sim {
         }
     }
 
+    async fn current_sha(&self, path: &str) -> Option<String> {
+        let head = self.inner_backend.head(&self.repo, true).await.unwrap();
+        self.inner_backend
+            .read_file(&self.repo, &head, path)
+            .await
+            .unwrap()
+            .map(|b| b.sha)
+    }
+
     async fn act_agent_put_normal(&mut self, step: usize) {
         let Some(idx) = self.pick_active_agent_idx() else {
             return;
@@ -378,13 +387,17 @@ impl Sim {
             self.body_sentinel
         );
         let key = self.agents[idx].key.clone();
-        let req = Request::builder()
+        let cur = self.current_sha(&file).await;
+        let mut builder = Request::builder()
             .method("PUT")
             .uri(format!("/fs/{file}"))
             .header("authorization", format!("Bearer {key}"))
-            .header("accept", "application/json")
-            .body(Body::from(body))
-            .unwrap();
+            .header("accept", "application/json");
+        builder = match cur {
+            Some(sha) => builder.header("if-match", format!("\"{sha}\"")),
+            None => builder.header("if-none-match", "*"),
+        };
+        let req = builder.body(Body::from(body)).unwrap();
         let (st, txt) = self.req(req).await;
         self.history_log.push(format!(
             "step {step}: PUT {file} by {} -> {st}",
@@ -413,14 +426,18 @@ impl Sim {
             self.body_sentinel
         );
         let key = self.agents[idx].key.clone();
-        let req = Request::builder()
+        let cur = self.current_sha(&file).await;
+        let mut builder = Request::builder()
             .method("PUT")
             .uri(format!("/fs/{file}"))
             .header("authorization", format!("Bearer {key}"))
             .header("accept", "application/json")
-            .header("x-reason", format!("dst update {step}"))
-            .body(Body::from(body))
-            .unwrap();
+            .header("x-reason", format!("dst update {step}"));
+        builder = match cur {
+            Some(sha) => builder.header("if-match", format!("\"{sha}\"")),
+            None => builder.header("if-none-match", "*"),
+        };
+        let req = builder.body(Body::from(body)).unwrap();
         let (st, txt) = self.req(req).await;
         self.history_log.push(format!(
             "step {step}: PUT(high-impact) {file} by {} -> {st}",
@@ -444,10 +461,12 @@ impl Sim {
             "AGENTS.md"
         };
         let key = self.agents[idx].key.clone();
+        let cur = self.current_sha(target).await.unwrap_or_default();
         let req = Request::builder()
             .method("PUT")
             .uri(format!("/fs/{target}"))
             .header("authorization", format!("Bearer {key}"))
+            .header("if-match", format!("\"{cur}\""))
             .header("accept", "application/json")
             .body(Body::from("# hijacked\n"))
             .unwrap();
@@ -482,19 +501,26 @@ impl Sim {
         if candidates.is_empty() {
             return;
         }
-        let target = &candidates[self.rng.gen_range(candidates.len())].path;
+        let target = &candidates[self.rng.gen_range(candidates.len())];
         let key = self.agents[idx].key.clone();
+        let payload = if self.rng.chance(1, 3) {
+            let dest = format!("projects/moved-{step}.md");
+            json!({ "moves": [{ "from": target.path, "to": dest, "if_match": target.sha }] })
+        } else {
+            json!({ "deletes": [{ "path": target.path, "if_match": target.sha }] })
+        };
         let req = Request::builder()
-            .method("DELETE")
-            .uri(format!("/fs/{target}"))
+            .method("POST")
+            .uri("/batch")
             .header("authorization", format!("Bearer {key}"))
+            .header("content-type", "application/json")
             .header("accept", "application/json")
-            .body(Body::empty())
+            .body(Body::from(payload.to_string()))
             .unwrap();
         let (st, txt) = self.req(req).await;
         self.history_log.push(format!(
-            "step {step}: DELETE {target} by {} -> {st}",
-            self.agents[idx].name
+            "step {step}: BATCH_DEL_OR_MV {} by {} -> {st}",
+            target.path, self.agents[idx].name
         ));
         if st == StatusCode::OK
             && let Ok(v) = serde_json::from_str::<Value>(&txt)
@@ -510,12 +536,22 @@ impl Sim {
         };
         let n = 1 + self.rng.gen_range(3);
         let mut writes = Vec::new();
+        let mut used = HashSet::new();
         for j in 0..n {
             let p = format!("projects/batch-{}-{j}.md", self.rng.gen_range(4));
-            writes.push(json!({
+            if !used.insert(p.clone()) {
+                continue;
+            }
+            let cur = self.current_sha(&p).await;
+            let mut item = json!({
                 "path": p,
                 "content": format!("# Batch {step}.{j}\n\n{}\n", self.body_sentinel),
-            }));
+            });
+            match cur {
+                Some(sha) => item["if_match"] = json!(sha),
+                None => item["if_none_match"] = json!("*"),
+            }
+            writes.push(item);
         }
         let payload = json!({ "writes": writes, "deletes": [] });
         let key = self.agents[idx].key.clone();
@@ -1009,10 +1045,12 @@ async fn committing_lease_crash_recovery() {
     let claude = &sim.agents[0];
 
     // Queue a high-impact write to profile.md so a pending review is created.
+    let prof_sha = sim.current_sha("profile.md").await.unwrap();
     let req = Request::builder()
         .method("PUT")
         .uri("/fs/profile.md")
         .header("authorization", format!("Bearer {}", claude.key))
+        .header("if-match", format!("\"{prof_sha}\""))
         .header("accept", "application/json")
         .body(Body::from("# Profile\n\nUpdated profile.\n"))
         .unwrap();
@@ -1080,7 +1118,10 @@ async fn committing_lease_crash_recovery() {
         .header("cookie", &sim.owner_cookie)
         .header("content-type", "application/x-www-form-urlencoded")
         .header("accept", "application/json")
-        .body(Body::from(format!("csrf={}&decision=approve", sim.owner_csrf)))
+        .body(Body::from(format!(
+            "csrf={}&decision=approve",
+            sim.owner_csrf
+        )))
         .unwrap();
     let (st2, txt2) = sim.req(approve_req).await;
     assert_eq!(

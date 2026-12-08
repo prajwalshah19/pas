@@ -55,14 +55,12 @@ fn agent_routes() -> Router<Shared> {
     // Writes may carry binaries up to MAX_BINARY_BYTES; everything else keeps a small limit.
     let fs_routes = get(fs::get)
         .put(fs::put)
-        .delete(fs::delete)
-        .post(fs::post)
         .layer(DefaultBodyLimit::max(types::MAX_BINARY_BYTES + 64 * 1024));
     Router::new()
         .route("/fs", get(fs::get))
         .route("/fs/", get(fs::get))
         .route("/fs/{*path}", fs_routes)
-        .route("/edit/{*path}", get(fs::edit))
+        .route("/edit/{*path}", get(fs::edit).post(fs::edit_post))
         .route(
             "/batch",
             post(fs::batch).layer(DefaultBodyLimit::max(

@@ -20,6 +20,8 @@ pub enum ApiError {
         content: Option<String>,
     },
     #[error("{0}")]
+    PreconditionRequired(String),
+    #[error("{0}")]
     Conflict(String),
     #[error("cursor is not in this memory's history; sync again without a cursor")]
     CursorInvalid,
@@ -53,6 +55,7 @@ impl ApiError {
             Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
             NotFound => (StatusCode::NOT_FOUND, "not_found"),
             PreconditionFailed { .. } => (StatusCode::PRECONDITION_FAILED, "precondition_failed"),
+            PreconditionRequired(_) => (StatusCode::PRECONDITION_REQUIRED, "precondition_required"),
             Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             CursorInvalid => (StatusCode::CONFLICT, "cursor_invalid"),
             TooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),

@@ -567,41 +567,6 @@ impl Store {
         Ok(())
     }
 
-    // ---- idempotency ----
-
-    pub async fn idempotent(
-        &self,
-        agent_id: &str,
-        key: &str,
-    ) -> sqlx::Result<Option<(String, i64, String)>> {
-        sqlx::query_as("select request, status, response from idempotency where agent_id = ? and key = ? and created_at > ?")
-            .bind(agent_id)
-            .bind(key)
-            .bind(self.now().saturating_sub(86400))
-            .fetch_optional(&self.pool)
-            .await
-    }
-
-    pub async fn save_idempotent(
-        &self,
-        agent_id: &str,
-        key: &str,
-        request: &str,
-        status: i64,
-        response: &str,
-    ) -> sqlx::Result<()> {
-        sqlx::query("insert or replace into idempotency (agent_id, key, request, status, response, created_at) values (?,?,?,?,?,?)")
-            .bind(agent_id)
-            .bind(key)
-            .bind(request)
-            .bind(status)
-            .bind(response)
-            .bind(self.now())
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     // ---- rate limits ----
 
     pub async fn writes_this_hour(&self, agent_id: &str) -> sqlx::Result<i64> {
@@ -767,10 +732,6 @@ impl Store {
         let t = self.now();
         sqlx::query("delete from sessions where expires_at <= ?")
             .bind(t)
-            .execute(&self.pool)
-            .await?;
-        sqlx::query("delete from idempotency where created_at <= ?")
-            .bind(t.saturating_sub(86400))
             .execute(&self.pool)
             .await?;
         sqlx::query("delete from rate where window < ?")
