@@ -1,23 +1,21 @@
-//! Peer-agent consensus review queue for high-impact agent writes.
+//! Review queue for high-impact agent writes.
+//!
+//! One rule: protected paths (`profile.md`, `preferences/`), deletes, and moves proposed by an
+//! agent require one approval from any other agent or the owner via `POST /reviews/{id}/vote`.
 //!
 //! Pending file bytes live in the org's private repo as staged git blobs (never on `main`,
-//! never in SQLite, never served on `/changes` or `/fs/`). When peer agents exist in the org,
-//! they see pending reviews in their scheduled `GET /changes` sync, inspect full diffs at
-//! `GET /reviews/pending`, and vote at `POST /reviews/{id}/vote`.
-//!
-//! Reaching quorum re-validates paths, author status, repo identity, blob integrity, size
-//! limits, and touched file SHAs before committing atomically to `main`. A peer rejection
-//! returns directly to the proposing agent without pinging the owner. Reviews unreviewed
-//! after 24h surface passively on `/reviews` and Home for the owner.
+//! never in SQLite, never served on `/changes` or `/fs/`). Approval re-validates paths, author
+//! status, repo identity, blob integrity, size limits, and touched file SHAs before committing
+//! atomically to `main`.
 
 use crate::auth::{Admin, Principal, Who};
 use crate::error::{ApiError, ApiResult};
 use crate::fs::fits_repo_budget;
-use crate::policy::{self, Quorum};
+use crate::policy;
 use crate::repo::{Author, Change, CommitOutcome, RepoRef, as_text, git_blob_sha};
 use crate::state::Shared;
 use crate::store::{
-    Agent, NewReview, NewReviewItem, Review, ReviewItem, ReviewOp, ReviewStatus, ReviewVote,
+    NewReview, NewReviewItem, Review, ReviewItem, ReviewOp, ReviewStatus, ReviewVote,
 };
 use crate::types::{MAX_REPO_BYTES, MemPath, PathKind};
 use crate::views;
@@ -29,7 +27,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 const MAX_CAS_ATTEMPTS: u32 = 5;
 
@@ -45,8 +43,8 @@ pub struct StageItem {
     pub masked: Vec<crate::secrets::Masked>,
 }
 
-/// Stage an agent write in the private repo and record a pending peer review.
-/// Returns `202 Accepted` with the review id, quorum info, and status URL.
+/// Stage an agent write in the private repo and record a pending review.
+/// Returns `202 Accepted` with the review id and status URL.
 #[allow(clippy::too_many_arguments)]
 pub async fn enqueue(
     st: &Shared,
@@ -56,8 +54,6 @@ pub async fn enqueue(
     action: &str,
     summary: &str,
     reasons: &[String],
-    quorum: Quorum,
-    bulk_destructive: bool,
     proposer_reason: Option<&str>,
     commit_message: &str,
     stage_items: &[StageItem],
@@ -74,7 +70,6 @@ pub async fn enqueue(
         ));
     };
     assert!(!stage_items.is_empty(), "cannot enqueue empty review");
-    assert!(quorum.required_approvals >= 1, "quorum must be >= 1");
 
     let paths: Vec<&str> = stage_items.iter().map(|i| i.path.as_str()).collect();
     policy::check_agent_paths(&p.who, &paths)?;
@@ -94,9 +89,6 @@ pub async fn enqueue(
                 reasons,
                 commit_message,
                 base_head,
-                required_approvals: quorum.required_approvals,
-                require_cross_provider: quorum.require_cross_provider,
-                bulk_destructive,
                 proposer_reason,
             },
             &db_items,
@@ -123,14 +115,6 @@ pub async fn enqueue(
         json!(format!("/reviews/{}/status", rev.id)),
     );
     extra.insert("reasons".into(), json!(reasons));
-    extra.insert(
-        "required_approvals".into(),
-        json!(quorum.required_approvals),
-    );
-    extra.insert(
-        "require_cross_provider".into(),
-        json!(quorum.require_cross_provider),
-    );
     extra.insert("cursor".into(), json!(base_head));
     Ok((StatusCode::ACCEPTED, Value::Object(extra)))
 }
@@ -300,7 +284,7 @@ async fn build_previews(
     (previews, warnings, repo_matches)
 }
 
-/// `GET /reviews`: passive owner list of pending, timed-out, and recent reviews.
+/// `GET /reviews`: owner list of pending and recent reviews.
 pub async fn list(
     State(st): State<Shared>,
     Admin(p): Admin,
@@ -308,15 +292,14 @@ pub async fn list(
     Query(q): Query<FormatQuery>,
 ) -> ApiResult<Response> {
     let rows = st.store.reviews(&p.org.id, 100).await?;
-    let now = st.now();
     if negotiate(&headers, q.format.as_deref()) == Fmt::Json {
-        let items: Vec<Value> = rows.iter().map(|r| review_summary_json(r, now)).collect();
+        let items: Vec<Value> = rows.iter().map(review_summary_json).collect();
         return Ok(Json(json!({ "reviews": items })).into_response());
     }
-    Ok(Html(views::reviews_list(&rows, now).into_string()).into_response())
+    Ok(Html(views::reviews_list(&rows).into_string()).into_response())
 }
 
-/// `GET /reviews/{id}`: owner detail page with full diffs, peer votes, and manual approve/reject.
+/// `GET /reviews/{id}`: owner detail page with full diffs, votes, and approve/reject vote form.
 pub async fn detail(
     State(st): State<Shared>,
     Admin(p): Admin,
@@ -331,7 +314,6 @@ pub async fn detail(
     let items = st.store.review_items(&rev.id).await?;
     let votes = st.store.review_votes(&rev.id).await?;
     let csrf = p.csrf.clone().unwrap_or_default();
-    let now = st.now();
     let current_repo = p.repo().ok();
     let (previews, mut warnings, repo_matches) =
         build_previews(&st, current_repo.as_ref(), &rev, &items).await;
@@ -357,25 +339,19 @@ pub async fn detail(
 
     if negotiate(&headers, q.format.as_deref()) == Fmt::Json {
         return Ok(Json(json!({
-            "review": review_summary_json(&rev, now),
+            "review": review_summary_json(&rev),
             "can_approve": can_approve,
             "warnings": warnings,
             "votes": votes.iter().map(vote_json).collect::<Vec<_>>(),
             "items": previews.iter().map(preview_json).collect::<Vec<_>>(),
+            "vote_url": format!("/reviews/{}/vote", rev.id),
         }))
         .into_response());
     }
     Ok(Html(
-        views::review_detail(&rev, &previews, &votes, &warnings, can_approve, now, &csrf)
-            .into_string(),
+        views::review_detail(&rev, &previews, &votes, &warnings, can_approve, &csrf).into_string(),
     )
     .into_response())
-}
-
-#[derive(Deserialize, Default)]
-pub struct DecisionForm {
-    pub csrf: Option<String>,
-    pub note: Option<String>,
 }
 
 async fn release_claim_logged(st: &Shared, review_id: &str, org_id: &str) {
@@ -393,128 +369,6 @@ async fn reject_claimed_logged(st: &Shared, review_id: &str, org_id: &str, by: &
         tracing::error!(review_id, error = %e, "failed to mark claimed review rejected");
     }
 }
-
-/// `POST /reviews/{id}/approve`: owner override approval. Re-validates everything and commits.
-pub async fn approve(
-    State(st): State<Shared>,
-    Admin(p): Admin,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> ApiResult<Response> {
-    let form: DecisionForm = serde_urlencoded::from_bytes(&body).unwrap_or_default();
-    let csrf = form
-        .csrf
-        .as_deref()
-        .or_else(|| headers.get("x-csrf").and_then(|v| v.to_str().ok()));
-    p.check_csrf(csrf)?;
-
-    let rev = st.store.review(&id).await?.ok_or(ApiError::NotFound)?;
-    if rev.org_id != p.org.id {
-        return Err(ApiError::NotFound);
-    }
-    let repo = p.repo()?;
-    if repo.repo_id != rev.repo_id {
-        return Err(ApiError::Conflict(
-            "the connected memory repo changed since this review was queued".into(),
-        ));
-    }
-    let agent = st
-        .store
-        .agent(&rev.agent_id)
-        .await?
-        .filter(|a| a.org_id == p.org.id)
-        .ok_or_else(|| ApiError::Conflict("this agent no longer exists".into()))?;
-    if agent.revoked_at.is_some() {
-        return Err(ApiError::Conflict(
-            "this agent has been revoked; reject this review instead".into(),
-        ));
-    }
-    if !st.store.claim_review_for_commit(&rev.id, &p.org.id).await? {
-        return Err(ApiError::Conflict("review is no longer pending".into()));
-    }
-
-    match commit_claimed_review(
-        &st,
-        &p.org.id,
-        &repo,
-        &rev,
-        &agent.id,
-        &agent.name,
-        "owner",
-        "owner",
-    )
-    .await
-    {
-        Ok(sha) => {
-            if negotiate(&headers, None) == Fmt::Json {
-                let resp = Json(json!({
-                    "id": rev.id, "status": "approved", "decided_by": "owner", "cursor": sha
-                }))
-                .into_response();
-                return Ok(with_cursor(resp, &sha));
-            }
-            Ok(see_other(&format!("/reviews/{}", rev.id)))
-        }
-        Err(e) => {
-            release_claim_logged(&st, &rev.id, &p.org.id).await;
-            Err(e)
-        }
-    }
-}
-
-/// `POST /reviews/{id}/reject`: owner override rejection.
-pub async fn reject(
-    State(st): State<Shared>,
-    Admin(p): Admin,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> ApiResult<Response> {
-    let form: DecisionForm = serde_urlencoded::from_bytes(&body).unwrap_or_default();
-    let csrf = form
-        .csrf
-        .as_deref()
-        .or_else(|| headers.get("x-csrf").and_then(|v| v.to_str().ok()));
-    p.check_csrf(csrf)?;
-
-    let rev = st.store.review(&id).await?.ok_or(ApiError::NotFound)?;
-    if rev.org_id != p.org.id {
-        return Err(ApiError::NotFound);
-    }
-    let note: Option<String> = form
-        .note
-        .map(|s| s.trim().chars().take(300).collect::<String>())
-        .filter(|s| !s.is_empty());
-
-    if !st
-        .store
-        .reject_review(&rev.id, &p.org.id, "owner", note.as_deref())
-        .await?
-    {
-        return Err(ApiError::Conflict("review is no longer pending".into()));
-    }
-    st.store
-        .audit(
-            &p.org.id,
-            "owner",
-            "review_rejected",
-            Some(&format!("{} ({})", rev.id, rev.summary)),
-            200,
-            None,
-        )
-        .await;
-
-    if negotiate(&headers, None) == Fmt::Json {
-        return Ok(Json(json!({
-            "id": rev.id, "status": "rejected", "decided_by": "owner", "note": note
-        }))
-        .into_response());
-    }
-    Ok(see_other(&format!("/reviews/{}", rev.id)))
-}
-
-// ---- peer consensus (agent-to-agent) ----
 
 /// `GET /reviews/pending`: pending reviews needing this peer agent's vote, with full diffs.
 pub async fn peer_pending(
@@ -536,7 +390,6 @@ pub async fn peer_pending(
         .pending_reviews_for_peer(&p.org.id, caller_id)
         .await?;
     let current_repo = p.repo().ok();
-    let now = st.now();
 
     let mut out = Vec::with_capacity(rows.len());
     for review in rows {
@@ -553,7 +406,7 @@ pub async fn peer_pending(
     }
     if negotiate(&headers, q.format.as_deref()) == Fmt::Html {
         let csrf = p.csrf.clone().unwrap_or_default();
-        return Ok(Html(views::peer_reviews_list(&out, &csrf, now).into_string()).into_response());
+        return Ok(Html(views::peer_reviews_list(&out, &csrf).into_string()).into_response());
     }
     let json_rows: Vec<Value> = out.iter().map(peer_entry_json).collect();
     Ok(Json(json!({ "pending_reviews": json_rows })).into_response())
@@ -581,7 +434,7 @@ pub async fn peer_detail(
     }
     if rev.agent_id == *caller_id {
         return Err(ApiError::Forbidden(
-            "you cannot peer-review your own write; check /reviews/{id}/status instead".into(),
+            "you cannot review your own write; check /reviews/{id}/status instead".into(),
         ));
     }
     let items = st.store.review_items(&rev.id).await?;
@@ -589,26 +442,17 @@ pub async fn peer_detail(
     let already_voted = votes.iter().any(|v| v.agent_id == *caller_id);
     let current_repo = p.repo().ok();
     let (previews, warnings, _) = build_previews(&st, current_repo.as_ref(), &rev, &items).await;
-    let now = st.now();
 
     if negotiate(&headers, q.format.as_deref()) == Fmt::Html {
         let csrf = p.csrf.clone().unwrap_or_default();
         return Ok(Html(
-            views::peer_review_detail(
-                &rev,
-                &previews,
-                &votes,
-                &warnings,
-                already_voted,
-                now,
-                &csrf,
-            )
-            .into_string(),
+            views::peer_review_detail(&rev, &previews, &votes, &warnings, already_voted, &csrf)
+                .into_string(),
         )
         .into_response());
     }
     Ok(Json(json!({
-        "review": review_summary_json(&rev, now),
+        "review": review_summary_json(&rev),
         "already_voted": already_voted,
         "warnings": warnings,
         "votes": votes.iter().map(vote_json).collect::<Vec<_>>(),
@@ -622,6 +466,7 @@ pub async fn peer_detail(
 pub struct VoteInput {
     pub decision: String,
     pub reason: Option<String>,
+    pub note: Option<String>,
     pub csrf: Option<String>,
 }
 
@@ -654,67 +499,25 @@ fn sanitize_vote_reason(raw: Option<String>) -> Option<String> {
     .filter(|s| !s.is_empty())
 }
 
-struct QuorumCheck {
-    quorum_met: bool,
-    approval_count: usize,
-    effective_required: i64,
-    has_cross: bool,
-    approver_label: String,
-}
-
-fn evaluate_quorum(rev: &Review, active_peers: &[Agent], votes: &[ReviewVote]) -> QuorumCheck {
-    let active_peer_ids: HashSet<&str> = active_peers.iter().map(|a| a.id.as_str()).collect();
-    let approvals: Vec<&ReviewVote> = votes
-        .iter()
-        .filter(|v| v.decision == "approve" && active_peer_ids.contains(v.agent_id.as_str()))
-        .collect();
-    assert!(
-        approvals.iter().all(|v| v.agent_id != rev.agent_id),
-        "author vote must never count toward peer quorum"
-    );
-    let effective_required = rev
-        .required_approvals
-        .min(active_peers.len().max(1) as i64)
-        .max(1);
-    let need_cross = rev.require_cross_provider != 0
-        && active_peers
-            .iter()
-            .any(|a| a.provider != rev.author_provider);
-    let has_cross = !need_cross
-        || approvals
-            .iter()
-            .any(|v| v.agent_provider != rev.author_provider);
-    let quorum_met = (approvals.len() as i64) >= effective_required && has_cross;
-    let approver_label = approvals
-        .iter()
-        .map(|v| format!("agent:{}", v.agent_name))
-        .collect::<Vec<_>>()
-        .join(",");
-    QuorumCheck {
-        quorum_met,
-        approval_count: approvals.len(),
-        effective_required,
-        has_cross,
-        approver_label,
-    }
-}
-
-async fn apply_peer_reject(
+async fn apply_reject_vote(
     st: &Shared,
     p: &Principal,
     rev: &Review,
-    voter_name: &str,
     reason: Option<&str>,
     wants_html: bool,
 ) -> ApiResult<Response> {
-    let note = format!(
-        "{voter_name}: {}",
-        reason.unwrap_or("rejected by peer review")
-    );
     let decided_by = p.actor();
-    st.store
-        .reject_review(&rev.id, &p.org.id, &decided_by, Some(&note))
-        .await?;
+    let note = match (&p.who, reason) {
+        (Who::Owner, r) => r.map(str::to_owned),
+        (Who::Agent { name, .. }, r) => Some(format!("{name}: {}", r.unwrap_or("rejected"))),
+    };
+    if !st
+        .store
+        .reject_review(&rev.id, &p.org.id, &decided_by, note.as_deref())
+        .await?
+    {
+        return Err(ApiError::Conflict("review is no longer pending".into()));
+    }
     st.store
         .audit(
             &p.org.id,
@@ -726,10 +529,18 @@ async fn apply_peer_reject(
         )
         .await;
     if wants_html {
+        if matches!(p.who, Who::Owner) {
+            return Ok(see_other(&format!("/reviews/{}", rev.id)));
+        }
         return Ok(Html(
             views::message(
                 "Review rejected",
-                &format!("Rejected {} back to {}: {note}", rev.id, rev.agent_name),
+                &format!(
+                    "Rejected {} back to {}: {}",
+                    rev.id,
+                    rev.agent_name,
+                    note.as_deref().unwrap_or("rejected")
+                ),
             )
             .into_string(),
         )
@@ -742,18 +553,22 @@ async fn apply_peer_reject(
     .into_response())
 }
 
-fn peer_approved_response(
+fn approved_vote_response(
+    who: &Who,
     review_id: &str,
-    approver_label: &str,
+    decided_by: &str,
     sha: &str,
     wants_html: bool,
 ) -> Response {
     if wants_html {
+        if matches!(who, Who::Owner) {
+            return see_other(&format!("/reviews/{review_id}"));
+        }
         return Html(
             views::message(
                 "Review approved and committed",
                 &format!(
-                    "Quorum reached for {review_id}; committed at {}.",
+                    "Approved {review_id}; committed at {}.",
                     &sha[..sha.len().min(8)]
                 ),
             )
@@ -763,17 +578,16 @@ fn peer_approved_response(
     }
     let resp = Json(json!({
         "id": review_id, "status": "approved", "decision": "approve",
-        "decided_by": approver_label, "cursor": sha
+        "decided_by": decided_by, "cursor": sha
     }))
     .into_response();
     with_cursor(resp, sha)
 }
 
-async fn finalize_peer_quorum(
+async fn apply_approve_vote(
     st: &Shared,
     p: &Principal,
     rev: &Review,
-    approver_label: &str,
     wants_html: bool,
 ) -> ApiResult<Response> {
     let repo = p.repo()?;
@@ -788,15 +602,16 @@ async fn finalize_peer_quorum(
         .await?
         .filter(|a| a.org_id == p.org.id && a.revoked_at.is_none())
     else {
-        if let Err(e) = st
-            .store
-            .reject_review(
-                &rev.id,
-                &p.org.id,
-                "system",
-                Some("author agent was revoked before quorum completed"),
-            )
-            .await
+        if matches!(p.who, Who::Agent { .. })
+            && let Err(e) = st
+                .store
+                .reject_review(
+                    &rev.id,
+                    &p.org.id,
+                    "system",
+                    Some("author agent was revoked before approval completed"),
+                )
+                .await
         {
             tracing::error!(review_id = %rev.id, error = %e, "failed to reject revoked-author review");
         }
@@ -807,7 +622,7 @@ async fn finalize_peer_quorum(
     if !st.store.claim_review_for_commit(&rev.id, &p.org.id).await? {
         return Err(ApiError::Conflict("review is no longer pending".into()));
     }
-
+    let approver = p.actor();
     match commit_claimed_review(
         st,
         &p.org.id,
@@ -815,16 +630,13 @@ async fn finalize_peer_quorum(
         rev,
         &author_agent.id,
         &author_agent.name,
-        approver_label,
-        &p.actor(),
+        &approver,
+        &approver,
     )
     .await
     {
-        Ok(sha) => Ok(peer_approved_response(
-            &rev.id,
-            approver_label,
-            &sha,
-            wants_html,
+        Ok(sha) => Ok(approved_vote_response(
+            &p.who, &rev.id, &approver, &sha, wants_html,
         )),
         Err(e) => {
             let terminal = matches!(
@@ -841,17 +653,14 @@ async fn finalize_peer_quorum(
     }
 }
 
-async fn load_votable_review(
-    st: &Shared,
-    org_id: &str,
-    id: &str,
-    voter_id: &str,
-) -> ApiResult<Review> {
+async fn load_votable_review(st: &Shared, p: &Principal, id: &str) -> ApiResult<Review> {
     let rev = st.store.review(id).await?.ok_or(ApiError::NotFound)?;
-    if rev.org_id != org_id {
+    if rev.org_id != p.org.id {
         return Err(ApiError::NotFound);
     }
-    if rev.agent_id == voter_id {
+    if let Who::Agent { id: voter_id, .. } = &p.who
+        && rev.agent_id == *voter_id
+    {
         return Err(ApiError::Forbidden(
             "you cannot vote on your own write".into(),
         ));
@@ -862,7 +671,8 @@ async fn load_votable_review(
     Ok(rev)
 }
 
-/// `POST /reviews/{id}/vote`: peer agent casts `approve` or `reject` on another agent's review.
+/// `POST /reviews/{id}/vote`: unified vote endpoint for both peer agents and the owner.
+/// One `approve` commits the review; one `reject` rejects it.
 pub async fn vote(
     State(st): State<Shared>,
     p: Principal,
@@ -870,16 +680,6 @@ pub async fn vote(
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
-    let Who::Agent {
-        id: voter_id,
-        name: voter_name,
-        provider: voter_provider,
-    } = &p.who
-    else {
-        return Err(ApiError::Forbidden(
-            "owners approve or reject at /reviews/{id}/approve or /reject".into(),
-        ));
-    };
     let input = parse_vote_input(&headers, &body)?;
     let csrf = input
         .csrf
@@ -893,77 +693,48 @@ pub async fn vote(
             "decision must be \"approve\" or \"reject\"".into(),
         ));
     }
-    let rev = load_votable_review(&st, &p.org.id, &id, voter_id).await?;
-    let reason = sanitize_vote_reason(input.reason);
-    let inserted = st
-        .store
-        .add_review_vote(
-            &rev.id,
-            voter_id,
-            voter_name,
-            voter_provider,
-            &decision,
-            reason.as_deref(),
-        )
-        .await?;
-    if !inserted {
-        return Err(ApiError::Conflict(
-            "you already voted on this review".into(),
-        ));
+    let rev = load_votable_review(&st, &p, &id).await?;
+    let reason = sanitize_vote_reason(input.reason.or(input.note));
+
+    if let Who::Agent {
+        id: voter_id,
+        name: voter_name,
+        provider: voter_provider,
+    } = &p.who
+    {
+        let inserted = st
+            .store
+            .add_review_vote(
+                &rev.id,
+                voter_id,
+                voter_name,
+                voter_provider,
+                &decision,
+                reason.as_deref(),
+            )
+            .await?;
+        if !inserted {
+            return Err(ApiError::Conflict(
+                "you already voted on this review".into(),
+            ));
+        }
+        st.store
+            .audit(
+                &p.org.id,
+                &p.actor(),
+                "review_vote",
+                Some(&format!("{} ({decision})", rev.id)),
+                200,
+                None,
+            )
+            .await;
     }
-    st.store
-        .audit(
-            &p.org.id,
-            &p.actor(),
-            "review_vote",
-            Some(&format!("{} ({decision})", rev.id)),
-            200,
-            None,
-        )
-        .await;
 
     let wants_html = negotiate(&headers, None) == Fmt::Html;
     if decision == "reject" {
-        return apply_peer_reject(&st, &p, &rev, voter_name, reason.as_deref(), wants_html).await;
+        return apply_reject_vote(&st, &p, &rev, reason.as_deref(), wants_html).await;
     }
-
-    let active_peers = st.store.active_peers(&p.org.id, &rev.agent_id).await?;
-    let votes = st.store.review_votes(&rev.id).await?;
-    let q = evaluate_quorum(&rev, &active_peers, &votes);
-    if !q.quorum_met {
-        return Ok(pending_vote_response(&rev.id, &q, wants_html));
-    }
-    finalize_peer_quorum(&st, &p, &rev, &q.approver_label, wants_html).await
-}
-
-fn pending_vote_response(review_id: &str, q: &QuorumCheck, wants_html: bool) -> Response {
-    if wants_html {
-        let extra = if q.has_cross {
-            ""
-        } else {
-            "; waiting for a different-provider peer"
-        };
-        return Html(
-            views::message(
-                "Vote recorded",
-                &format!(
-                    "Recorded approval on {review_id} ({}/{} approvals{extra}).",
-                    q.approval_count, q.effective_required
-                ),
-            )
-            .into_string(),
-        )
-        .into_response();
-    }
-    Json(json!({
-        "id": review_id,
-        "status": "pending",
-        "decision": "approve",
-        "approvals": q.approval_count,
-        "required_approvals": q.effective_required,
-        "needs_cross_provider": !q.has_cross,
-    }))
-    .into_response()
+    apply_approve_vote(&st, &p, &rev, wants_html).await
 }
 
 async fn load_staged_review_blobs<'a>(
@@ -1181,7 +952,7 @@ pub async fn status(
     let items = st.store.review_items(&rev.id).await?;
     let votes = st.store.review_votes(&rev.id).await?;
     let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
-    let external_status = rev.external_status(st.now());
+    let external_status = rev.external_status();
 
     if negotiate(&headers, q.format.as_deref()) == Fmt::Html {
         return Ok(
@@ -1189,7 +960,6 @@ pub async fn status(
                 .into_response(),
         );
     }
-    let approvals = votes.iter().filter(|v| v.decision == "approve").count();
     let body = json!({
         "id": rev.id,
         "status": external_status,
@@ -1198,9 +968,6 @@ pub async fn status(
         "reasons": rev.reason_list(),
         "proposer_reason": rev.proposer_reason,
         "paths": paths,
-        "approvals": approvals,
-        "required_approvals": rev.required_approvals,
-        "require_cross_provider": rev.require_cross_provider != 0,
         "votes": votes.iter().map(vote_json).collect::<Vec<_>>(),
         "created_at": rev.created_at,
         "decided_at": rev.decided_at,
@@ -1225,9 +992,6 @@ fn peer_entry_json(entry: &PeerReviewEntry) -> Value {
         "summary": rev.summary,
         "reasons": rev.reason_list(),
         "proposer_reason": rev.proposer_reason,
-        "required_approvals": rev.required_approvals,
-        "require_cross_provider": rev.require_cross_provider != 0,
-        "bulk_destructive": rev.bulk_destructive != 0,
         "created_at": rev.created_at,
         "peer_url": format!("/reviews/{}/peer", rev.id),
         "vote_url": format!("/reviews/{}/vote", rev.id),
@@ -1237,7 +1001,7 @@ fn peer_entry_json(entry: &PeerReviewEntry) -> Value {
     })
 }
 
-fn review_summary_json(rev: &Review, now: i64) -> Value {
+fn review_summary_json(rev: &Review) -> Value {
     json!({
         "id": rev.id,
         "agent_id": rev.agent_id,
@@ -1247,10 +1011,7 @@ fn review_summary_json(rev: &Review, now: i64) -> Value {
         "summary": rev.summary,
         "reasons": rev.reason_list(),
         "proposer_reason": rev.proposer_reason,
-        "required_approvals": rev.required_approvals,
-        "require_cross_provider": rev.require_cross_provider != 0,
-        "bulk_destructive": rev.bulk_destructive != 0,
-        "status": rev.external_status(now),
+        "status": rev.external_status(),
         "created_at": rev.created_at,
         "decided_at": rev.decided_at,
         "decided_by": rev.decided_by,

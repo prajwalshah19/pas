@@ -102,8 +102,6 @@ fn admin_routes() -> Router<Shared> {
         .route("/agents/{id}/undo", get(undo::page).post(undo::apply))
         .route("/reviews", get(review::list))
         .route("/reviews/{id}", get(review::detail))
-        .route("/reviews/{id}/approve", post(review::approve))
-        .route("/reviews/{id}/reject", post(review::reject))
         .route("/audit", get(admin::audit))
         .route("/webhooks/github", post(webhooks::github))
 }

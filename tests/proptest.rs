@@ -3,7 +3,6 @@
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
 use pas::fs::fits_repo_budget;
-use pas::policy::quorum_for_peers;
 use pas::secrets::mask;
 use pas::types::{MAX_REPO_BYTES, MemPath, PathKind};
 use proptest::prelude::*;
@@ -55,30 +54,6 @@ proptest! {
             // Any accepted path must round-trip identically.
             let reparsed = MemPath::parse(s, PathKind::File).unwrap();
             prop_assert_eq!(parsed, reparsed);
-        }
-    }
-
-    #[test]
-    fn quorum_for_peers_respects_bounds_and_diversity(
-        author in prop_oneof!["anthropic", "openai", "xai", "google"],
-        peers in proptest::collection::vec(prop_oneof!["anthropic", "openai", "xai", "google"], 0..8),
-        bulk in any::<bool>(),
-    ) {
-        let peer_refs: Vec<&str> = peers.iter().map(String::as_str).collect();
-        let q = quorum_for_peers(&author, &peer_refs, bulk);
-        if peers.is_empty() {
-            prop_assert!(q.is_none());
-        } else {
-            let q = q.unwrap();
-            prop_assert!(q.required_approvals >= 1);
-            prop_assert!(q.required_approvals as usize <= peers.len());
-            if bulk && peers.len() >= 2 {
-                prop_assert_eq!(q.required_approvals, 2);
-            } else {
-                prop_assert_eq!(q.required_approvals, 1);
-            }
-            let expected_cross = peers.iter().any(|p| p != &author);
-            prop_assert_eq!(q.require_cross_provider, expected_cross);
         }
     }
 

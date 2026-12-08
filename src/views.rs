@@ -287,7 +287,6 @@ pub struct Dashboard<'a> {
     pub agents: &'a [Agent],
     pub recent: &'a [AuditRow],
     pub head: Option<&'a str>,
-    pub timed_out_reviews: i64,
 }
 
 pub fn dashboard(d: Dashboard) -> Markup {
@@ -301,9 +300,6 @@ pub fn dashboard(d: Dashboard) -> Markup {
             @match &d.org.repo_full_name {
                 Some(repo) => p class="ok" { "Repo: " code { (repo) } @if let Some(h) = d.head { " · head " code { (short(h)) } } }
                 None => p class="note" { "Memory isn't connected to a repo yet. " a href="/setup" { "Finish setup" } "." }
-            }
-            @if d.timed_out_reviews > 0 {
-                p class="note" { (d.timed_out_reviews) " review(s) timed out waiting for peer agents (24h+). " a href="/reviews" { "Inspect" } "." }
             }
             h2 { "Agents" }
             @if d.agents.is_empty() { p { "None yet. " a href="/agents" { "Add one" } "." } }
@@ -630,19 +626,6 @@ pub fn review_queued(
     )
 }
 
-fn quorum_label(rev: &Review) -> String {
-    let base = if rev.required_approvals == 1 {
-        "1 peer".to_owned()
-    } else {
-        format!("{} peers", rev.required_approvals)
-    };
-    if rev.require_cross_provider != 0 {
-        format!("{base} (cross-provider)")
-    } else {
-        base
-    }
-}
-
 fn review_items_markup(items: &[ReviewItemPreview]) -> Markup {
     html! {
         @for item in items {
@@ -686,28 +669,26 @@ fn review_votes_markup(votes: &[ReviewVote]) -> Markup {
     }
 }
 
-pub fn reviews_list(reviews: &[Review], now: i64) -> Markup {
+pub fn reviews_list(reviews: &[Review]) -> Markup {
     page(
         "Reviews",
         Some("/"),
         Some(admin_nav()),
         html! {
             h1 { "Reviews" }
-            p { "High-impact agent writes are reviewed by peer agents automatically. Pending reviews unreviewed after 24h appear as timed out; you can inspect or override any review here." }
+            p { "Protected paths, deletes, and moves proposed by an agent need one approval from another agent or the owner." }
             @if reviews.is_empty() {
                 p { "No reviews yet." }
             } @else {
                 table {
-                    tr { th { "When (UTC)" } th { "Agent" } th { "Change" } th { "Why" } th { "Quorum" } th { "Status" } th { "Decided by" } th {} }
+                    tr { th { "When (UTC)" } th { "Agent" } th { "Change" } th { "Why" } th { "Status" } th { "Decided by" } th {} }
                     @for r in reviews {
-                        @let st = r.external_status(now);
                         tr {
                             td { (fmt_time(r.created_at)) }
                             td { (r.agent_name) }
                             td { (r.summary) }
                             td { (r.reason_list().join(", ")) }
-                            td { (quorum_label(r)) }
-                            td { (if st == "timed_out" { "timed out (24h+)" } else { st }) }
+                            td { (r.external_status()) }
                             td { (r.decided_by.as_deref().unwrap_or("—")) }
                             td { a href={ "/reviews/" (r.id) } title="Inspect review" { "↗" } }
                         }
@@ -724,10 +705,9 @@ pub fn review_detail(
     votes: &[ReviewVote],
     warnings: &[String],
     can_approve: bool,
-    now: i64,
     csrf: &str,
 ) -> Markup {
-    let status = rev.external_status(now);
+    let status = rev.external_status();
     page(
         &format!("Review {}", rev.id),
         Some("/reviews"),
@@ -737,8 +717,7 @@ pub fn review_detail(
             p {
                 "Agent: " strong { (rev.agent_name) } " (" (rev.author_provider) ")"
                 " · queued " (fmt_time(rev.created_at)) " UTC"
-                " · quorum: " (quorum_label(rev))
-                " · status: " strong { (if status == "timed_out" { "timed out (24h+)" } else { status }) }
+                " · status: " strong { (status) }
                 @if let Some(by) = &rev.decided_by { " · by " (by) }
                 @if let Some(sha) = &rev.commit_sha { " · commit " code { (short(sha)) } }
             }
@@ -754,24 +733,23 @@ pub fn review_detail(
             }
             (review_votes_markup(votes))
             (review_items_markup(items))
-            @if status == "pending" || status == "timed_out" {
+            @if status == "pending" {
                 hr;
-                form method="post" action={ "/reviews/" (rev.id) "/approve" } style="display:inline-block;margin-right:.5rem" {
+                form method="post" action={ "/reviews/" (rev.id) "/vote" } {
                     input type="hidden" name="csrf" value=(csrf);
-                    button disabled[!can_approve] { "Approve and commit" }
-                }
-                form method="post" action={ "/reviews/" (rev.id) "/reject" } style="display:inline-block" {
-                    input type="hidden" name="csrf" value=(csrf);
-                    input name="note" placeholder="Optional reason";
-                    " "
-                    button { "Reject" }
+                    p { input name="reason" placeholder="Optional reason"; }
+                    p {
+                        button name="decision" value="approve" disabled[!can_approve] { "Approve and commit" }
+                        " "
+                        button name="decision" value="reject" { "Reject" }
+                    }
                 }
             }
         },
     )
 }
 
-pub fn peer_reviews_list(entries: &[PeerReviewEntry], csrf: &str, now: i64) -> Markup {
+pub fn peer_reviews_list(entries: &[PeerReviewEntry], csrf: &str) -> Markup {
     page(
         "Pending peer reviews",
         Some("/fs/"),
@@ -788,8 +766,6 @@ pub fn peer_reviews_list(entries: &[PeerReviewEntry], csrf: &str, now: i64) -> M
                     p {
                         "From " strong { (rev.agent_name) } " (" (rev.author_provider) ")"
                         " · queued " (fmt_time(rev.created_at)) " UTC"
-                        " · quorum: " (quorum_label(rev))
-                        @if rev.is_timed_out(now) { " · timed out (24h+)" }
                     }
                     p { "Why: " (rev.reason_list().join(", ")) "." }
                     @if let Some(pr) = &rev.proposer_reason { p { "Proposer note: " (pr) } }
@@ -798,7 +774,7 @@ pub fn peer_reviews_list(entries: &[PeerReviewEntry], csrf: &str, now: i64) -> M
                     (review_items_markup(&entry.items))
                     form method="post" action={ "/reviews/" (rev.id) "/vote" } {
                         input type="hidden" name="csrf" value=(csrf);
-                        p { input name="reason" placeholder="Short reason (required for reject)"; }
+                        p { input name="reason" placeholder="Short reason (optional)"; }
                         p {
                             button name="decision" value="approve" { "Approve" }
                             " "
@@ -817,10 +793,9 @@ pub fn peer_review_detail(
     votes: &[ReviewVote],
     warnings: &[String],
     already_voted: bool,
-    now: i64,
     csrf: &str,
 ) -> Markup {
-    let status = rev.external_status(now);
+    let status = rev.external_status();
     page(
         &format!("Peer review {}", rev.id),
         Some("/reviews/pending"),
@@ -829,7 +804,6 @@ pub fn peer_review_detail(
             h1 { "Peer review: " (rev.summary) }
             p {
                 "From " strong { (rev.agent_name) } " (" (rev.author_provider) ")"
-                " · quorum: " (quorum_label(rev))
                 " · status: " strong { (status) }
             }
             p { "Why: " (rev.reason_list().join(", ")) "." }
@@ -839,7 +813,7 @@ pub fn peer_review_detail(
             (review_items_markup(items))
             @if already_voted {
                 p.ok { "You already voted on this review." }
-            } @else if status == "pending" || status == "timed_out" {
+            } @else if status == "pending" {
                 hr;
                 form method="post" action={ "/reviews/" (rev.id) "/vote" } {
                     input type="hidden" name="csrf" value=(csrf);
@@ -862,7 +836,7 @@ pub fn review_status(rev: &Review, status: &str, paths: &[&str], votes: &[Review
         None,
         html! {
             h1 { "Review " code { (rev.id) } }
-            p { "Status: " strong { (status) } " · quorum: " (quorum_label(rev)) }
+            p { "Status: " strong { (status) } }
             p { "Change: " (rev.summary) }
             p { "Why: " (rev.reason_list().join(", ")) "." }
             @if !paths.is_empty() {

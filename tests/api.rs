@@ -133,6 +133,27 @@ impl T {
     async fn admin_cookie(&self) -> String {
         self.req("GET", "/auth/dev", &[], "").await.cookie()
     }
+
+    async fn owner_approve(&self, review_id: &str) -> Resp {
+        let admin = self.admin_cookie().await;
+        let csrf = csrf_from(
+            &self
+                .req("GET", "/agents", &[("cookie", &admin)], "")
+                .await
+                .body,
+        );
+        self.req(
+            "POST",
+            &format!("/reviews/{review_id}/vote"),
+            &[
+                ("cookie", &admin),
+                ("accept", "application/json"),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!("csrf={csrf}&decision=approve"),
+        )
+        .await
+    }
 }
 
 fn csrf_from(html: &str) -> String {
@@ -251,11 +272,13 @@ async fn agent_reads_writes_and_syncs() {
     let r = t.api("GET", "/changes", &[], "").await;
     assert!(r.body.contains("A README.md") && r.body.contains("A people/mom.md"));
 
-    // Single-agent org: high-impact move and delete auto-commit directly (no peer exists).
+    // Moves and deletes queue for review and commit once approved (by a peer or owner).
     let r = t
         .api("POST", "/fs/people/mom.md?mv=people/mother.md", &[], "")
         .await;
-    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.status, 202, "{}", r.body);
+    let mv_rev = r.json()["review_id"].as_str().unwrap().to_owned();
+    assert_eq!(t.owner_approve(&mv_rev).await.status, 200);
     assert_eq!(t.api("GET", "/fs/people/mom.md", &[], "").await.status, 404);
     let r = t.api("GET", &format!("/changes?since={c1}"), &[], "").await;
     assert!(
@@ -264,7 +287,9 @@ async fn agent_reads_writes_and_syncs() {
         r.body
     );
     let r = t.api("DELETE", "/fs/people/mother.md", &[], "").await;
-    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.status, 202, "{}", r.body);
+    let del_rev = r.json()["review_id"].as_str().unwrap().to_owned();
+    assert_eq!(t.owner_approve(&del_rev).await.status, 200);
     assert_eq!(
         t.api("DELETE", "/fs/people/mother.md", &[], "")
             .await
@@ -969,10 +994,12 @@ async fn batch_writes_are_one_atomic_commit() {
         t.api("POST", "/batch", &[], body.to_string()).await.status,
         422
     );
-    // Single-agent org: batch delete auto-commits directly.
+    // Batch delete queues for review and lands once approved.
     let body = serde_json::json!({ "deletes": [{ "path": "sources/drive/MANIFEST.md" }] });
     let r = t.api("POST", "/batch", &[], body.to_string()).await;
-    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.status, 202, "{}", r.body);
+    let del_rev = r.json()["review_id"].as_str().unwrap().to_owned();
+    assert_eq!(t.owner_approve(&del_rev).await.status, 200);
     assert_eq!(
         t.api("GET", "/fs/sources/drive/MANIFEST.md", &[], "")
             .await
@@ -1394,14 +1421,26 @@ async fn selective_owner_review_queue_and_lifecycle() {
         404
     );
     assert_eq!(t.api("GET", "/reviews", &[], "").await.status, 403);
+    // Separate /approve and /reject routes are removed (404); author cannot self-vote on /vote (403).
     assert_eq!(
         t.api("POST", &format!("/reviews/{rev_pref}/approve"), &[], "")
             .await
             .status,
+        404
+    );
+    assert_eq!(
+        t.api(
+            "POST",
+            &format!("/reviews/{rev_pref}/vote"),
+            &[("content-type", "application/json")],
+            r#"{"decision":"approve"}"#,
+        )
+        .await
+        .status,
         403
     );
 
-    // Owner detail page shows diff + CSRF; missing CSRF is refused; approving lands on main.
+    // Owner detail page shows diff + CSRF; missing CSRF is refused; voting approve lands on main.
     let detail = t
         .req(
             "GET",
@@ -1416,9 +1455,12 @@ async fn selective_owner_review_queue_and_lifecycle() {
     assert_eq!(
         t.req(
             "POST",
-            &format!("/reviews/{rev_pref}/approve"),
-            &[("cookie", &admin)],
-            "",
+            &format!("/reviews/{rev_pref}/vote"),
+            &[
+                ("cookie", &admin),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            "decision=approve",
         )
         .await
         .status,
@@ -1427,27 +1469,27 @@ async fn selective_owner_review_queue_and_lifecycle() {
     let approved = t
         .req(
             "POST",
-            &format!("/reviews/{rev_pref}/approve"),
+            &format!("/reviews/{rev_pref}/vote"),
             &[
                 ("cookie", &admin),
                 ("accept", "application/json"),
                 ("content-type", "application/x-www-form-urlencoded"),
             ],
-            format!("csrf={csrf}"),
+            format!("csrf={csrf}&decision=approve"),
         )
         .await;
     assert_eq!(approved.status, 200, "{}", approved.body);
     let commit_sha = approved.json()["cursor"].as_str().unwrap().to_owned();
-    // Second approve fails with 409.
+    // Second vote fails with 409.
     assert_eq!(
         t.req(
             "POST",
-            &format!("/reviews/{rev_pref}/approve"),
+            &format!("/reviews/{rev_pref}/vote"),
             &[
                 ("cookie", &admin),
                 ("content-type", "application/x-www-form-urlencoded"),
             ],
-            format!("csrf={csrf}"),
+            format!("csrf={csrf}&decision=approve"),
         )
         .await
         .status,
@@ -1486,16 +1528,17 @@ async fn selective_owner_review_queue_and_lifecycle() {
     assert!(prof_detail.body.contains("sk_live_***"));
     assert!(!prof_detail.body.contains(stripe));
 
-    // Reject with note: main stays untouched and agent sees rejected + note.
+    // Reject with note via unified /vote (HTML browser form): redirects to review page.
     let rej = t
         .req(
             "POST",
-            &format!("/reviews/{rev_prof}/reject"),
+            &format!("/reviews/{rev_prof}/vote"),
             &[
                 ("cookie", &admin),
+                ("accept", "text/html"),
                 ("content-type", "application/x-www-form-urlencoded"),
             ],
-            format!("csrf={csrf}&note=keep+original+bio"),
+            format!("csrf={csrf}&decision=reject&reason=keep+original+bio"),
         )
         .await;
     assert_eq!(rej.status, 303);
@@ -1537,8 +1580,7 @@ async fn selective_owner_review_queue_and_lifecycle() {
         form_save.body
     );
 
-    // 3. Batch threshold: 25 brand-new files land directly; 20 existing edits land directly;
-    //    20 existing edits + 5 no-ops land directly; 21 existing edits wait for review.
+    // 3. Routine batch edits land directly regardless of count (bulk threshold removed).
     let new_25: Vec<_> = (0..25)
         .map(|i| serde_json::json!({ "path": format!("sources/import/f{i:02}.md"), "content": format!("v1 {i}\n") }))
         .collect();
@@ -1553,54 +1595,20 @@ async fn selective_owner_review_queue_and_lifecycle() {
         .status,
         200
     );
-    let edit_20: Vec<_> = (0..20)
-        .map(|i| serde_json::json!({ "path": format!("sources/import/f{i:02}.md"), "content": format!("v2 {i}\n") }))
-        .collect();
-    assert_eq!(
-        t.api(
-            "POST",
-            "/batch",
-            &[],
-            serde_json::json!({ "writes": edit_20 }).to_string()
-        )
-        .await
-        .status,
-        200
-    );
-    // 20 actual edits + 5 unchanged no-ops → still only 20 effective changes → lands directly.
-    let mut edit_20_plus_noops: Vec<_> = (0..20)
-        .map(|i| serde_json::json!({ "path": format!("sources/import/f{i:02}.md"), "content": format!("v3 {i}\n") }))
-        .collect();
-    for i in 20..25 {
-        edit_20_plus_noops.push(
-            serde_json::json!({ "path": format!("sources/import/f{i:02}.md"), "content": format!("v1 {i}\n") }),
-        );
-    }
-    assert_eq!(
-        t.api(
-            "POST",
-            "/batch",
-            &[],
-            serde_json::json!({ "writes": edit_20_plus_noops }).to_string()
-        )
-        .await
-        .status,
-        200
-    );
-    // 21 actual existing edits → held for review!
     let edit_21: Vec<_> = (0..21)
         .map(|i| serde_json::json!({ "path": format!("sources/import/f{i:02}.md"), "content": format!("v4 {i}\n") }))
         .collect();
-    let r21 = t
-        .api(
+    assert_eq!(
+        t.api(
             "POST",
             "/batch",
             &[],
             serde_json::json!({ "writes": edit_21 }).to_string(),
         )
-        .await;
-    assert_eq!(r21.status, 202, "{}", r21.body);
-    assert!(r21.body.contains("over 20"), "{}", r21.body);
+        .await
+        .status,
+        200
+    );
 
     // 4. Stale base_sha conflict on approval, expired blob (410), and revoked agent (409).
     let r_stale = t
@@ -1624,12 +1632,12 @@ async fn selective_owner_review_queue_and_lifecycle() {
     assert_eq!(
         t.req(
             "POST",
-            &format!("/reviews/{rev_stale}/approve"),
+            &format!("/reviews/{rev_stale}/vote"),
             &[
                 ("cookie", &admin),
                 ("content-type", "application/x-www-form-urlencoded"),
             ],
-            format!("csrf={csrf}"),
+            format!("csrf={csrf}&decision=approve"),
         )
         .await
         .status,
@@ -1653,12 +1661,12 @@ async fn selective_owner_review_queue_and_lifecycle() {
     assert_eq!(
         t.req(
             "POST",
-            &format!("/reviews/{rev_exp}/approve"),
+            &format!("/reviews/{rev_exp}/vote"),
             &[
                 ("cookie", &admin),
                 ("content-type", "application/x-www-form-urlencoded"),
             ],
-            format!("csrf={csrf}"),
+            format!("csrf={csrf}&decision=approve"),
         )
         .await
         .status,
@@ -1681,12 +1689,12 @@ async fn selective_owner_review_queue_and_lifecycle() {
     assert_eq!(
         t.req(
             "POST",
-            &format!("/reviews/{rev_revoked}/approve"),
+            &format!("/reviews/{rev_revoked}/vote"),
             &[
                 ("cookie", &admin),
                 ("content-type", "application/x-www-form-urlencoded"),
             ],
-            format!("csrf={csrf}"),
+            format!("csrf={csrf}&decision=approve"),
         )
         .await
         .status,
@@ -1821,12 +1829,13 @@ async fn selective_owner_undo_preserves_other_work() {
     assert_eq!(
         t.req(
             "POST",
-            &format!("/reviews/{del_rev}/approve"),
+            &format!("/reviews/{del_rev}/vote"),
             &[
                 ("cookie", &admin),
+                ("accept", "text/html"),
                 ("content-type", "application/x-www-form-urlencoded"),
             ],
-            format!("csrf={csrf}"),
+            format!("csrf={csrf}&decision=approve"),
         )
         .await
         .status,
@@ -2156,19 +2165,39 @@ async fn selective_undo_refuses_truncated_history() {
 }
 
 #[tokio::test]
-async fn peer_consensus_signaling_quorum_and_timeout() {
+async fn peer_consensus_signaling_and_single_approval_rule() {
     let t = setup(1000).await;
     let admin = t.admin_cookie().await;
 
-    // 1. Single-agent org (P == 0): high-impact write auto-commits directly, while root README stays 403.
+    // 1. Even in a single-agent org, protected paths queue for review (one rule: any peer or owner approves).
     let single = t.api("PUT", "/fs/preferences/solo.md", &[], "solo\n").await;
-    assert_eq!(single.status, 201, "{}", single.body);
+    assert_eq!(single.status, 202, "{}", single.body);
+    let rev_solo = single.json()["review_id"].as_str().unwrap().to_owned();
+    let csrf = csrf_from(
+        &t.req("GET", "/agents", &[("cookie", &admin)], "")
+            .await
+            .body,
+    );
+    let owner_ok = t
+        .req(
+            "POST",
+            &format!("/reviews/{rev_solo}/vote"),
+            &[
+                ("cookie", &admin),
+                ("accept", "application/json"),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+            format!("csrf={csrf}&decision=approve"),
+        )
+        .await;
+    assert_eq!(owner_ok.status, 200, "{}", owner_ok.body);
+    assert_eq!(owner_ok.json()["decided_by"], "owner");
     assert_eq!(
         t.api("PUT", "/fs/README.md", &[], "nope\n").await.status,
         403
     );
 
-    // Add a cross-provider peer agent (muse).
+    // Add a peer agent (muse).
     let muse =
         t.st.store
             .create_agent(&t.org_id, "muse", "muse", None)
@@ -2177,7 +2206,7 @@ async fn peer_consensus_signaling_quorum_and_timeout() {
     let muse_key = t.st.store.create_api_key(&muse.id, 86400).await.unwrap();
     let muse_auth = format!("Bearer {muse_key}");
 
-    // 2. 2-agent org (P == 1): grok proposes preferences/coffee.md with X-Reason.
+    // 2. grok proposes preferences/coffee.md with X-Reason.
     let c0 = t
         .req("GET", "/fs/", &[("authorization", &muse_auth)], "")
         .await
@@ -2192,12 +2221,6 @@ async fn peer_consensus_signaling_quorum_and_timeout() {
         .await;
     assert_eq!(prop.status, 202, "{}", prop.body);
     let rev1 = prop.json()["review_id"].as_str().unwrap().to_owned();
-    assert_eq!(prop.json()["required_approvals"], 1);
-    assert_eq!(prop.json()["require_cross_provider"], true);
-
-    // Home dashboard does NOT nag the owner for fresh pending peer reviews.
-    let home = t.req("GET", "/", &[("cookie", &admin)], "").await;
-    assert!(!home.body.contains("timed out"), "{}", home.body);
 
     // Signaling on scheduled GET /changes: author does NOT see its own review, peer DOES (both text & JSON, cache-isolated).
     let author_changes = t.api("GET", &format!("/changes?since={c0}"), &[], "").await;
@@ -2279,7 +2302,7 @@ async fn peer_consensus_signaling_quorum_and_timeout() {
         403
     );
 
-    // Peer approves -> quorum met -> auto-commits to main!
+    // Peer approves -> commits to main immediately!
     let vote1 = t
         .req(
             "POST",
@@ -2300,7 +2323,6 @@ async fn peer_consensus_signaling_quorum_and_timeout() {
             .body
             .ends_with("Oat cortado\n")
     );
-    // Peer's next /changes no longer signals pending_reviews.
     let after_ch = t
         .req(
             "GET",
@@ -2312,7 +2334,7 @@ async fn peer_consensus_signaling_quorum_and_timeout() {
     assert!(!after_ch.body.contains("pending_reviews:"));
     assert_eq!(after_ch.header("x-pending-reviews"), "");
 
-    // 3. Peer rejection returns directly to proposing agent without pinging owner.
+    // 3. Peer rejection returns directly to proposing agent.
     let del_prop = t.api("DELETE", "/fs/preferences/coffee.md", &[], "").await;
     assert_eq!(del_prop.status, 202);
     let rev_del = del_prop.json()["review_id"].as_str().unwrap().to_owned();
@@ -2344,9 +2366,7 @@ async fn peer_consensus_signaling_quorum_and_timeout() {
         "muse: mark superseded instead of deleting"
     );
 
-    // 4. 3-agent org (grok[other], grok2[other], muse[muse]):
-    //    - Normal high-impact requires cross-provider approval.
-    //    - Bulk destructive (>5 deletes) requires 2 approvals (at least 1 cross-provider).
+    // 4. Any peer (even same provider label) approves with 1 vote — no cross-provider restriction.
     let grok2 =
         t.st.store
             .create_agent(&t.org_id, "grok2", "other", None)
@@ -2358,7 +2378,6 @@ async fn peer_consensus_signaling_quorum_and_timeout() {
     let prof_prop = t.api("PUT", "/fs/profile.md", &[], "# Updated bio\n").await;
     assert_eq!(prof_prop.status, 202);
     let rev_prof = prof_prop.json()["review_id"].as_str().unwrap().to_owned();
-    // Same-provider peer votes approve -> still pending waiting for cross-provider!
     let same_v = t
         .req(
             "POST",
@@ -2371,141 +2390,15 @@ async fn peer_consensus_signaling_quorum_and_timeout() {
         )
         .await;
     assert_eq!(same_v.status, 200, "{}", same_v.body);
-    assert_eq!(same_v.json()["status"], "pending");
-    assert_eq!(same_v.json()["needs_cross_provider"], true);
-    // Duplicate vote by same peer -> 409.
-    assert_eq!(
-        t.req(
-            "POST",
-            &format!("/reviews/{rev_prof}/vote"),
-            &[
-                ("authorization", &grok2_auth),
-                ("content-type", "application/json"),
-            ],
-            r#"{"decision":"approve"}"#,
-        )
-        .await
-        .status,
-        409
-    );
-    // Cross-provider peer (muse) approves -> commits!
-    let cross_v = t
-        .req(
-            "POST",
-            &format!("/reviews/{rev_prof}/vote"),
-            &[
-                ("authorization", &muse_auth),
-                ("content-type", "application/json"),
-            ],
-            r#"{"decision":"approve"}"#,
-        )
-        .await;
-    assert_eq!(cross_v.status, 200, "{}", cross_v.body);
-    assert_eq!(cross_v.json()["status"], "approved");
+    assert_eq!(same_v.json()["status"], "approved");
+    assert_eq!(same_v.json()["decided_by"], "agent:grok2");
 
-    // Bulk destructive (>5 deletes): needs 2 approvals (at least 1 cross-provider).
-    let six_new: Vec<_> = (0..6)
-        .map(|i| serde_json::json!({ "path": format!("projects/bulk{i}.md"), "content": format!("{i}\n") }))
-        .collect();
-    assert_eq!(
-        t.api(
-            "POST",
-            "/batch",
-            &[],
-            serde_json::json!({ "writes": six_new }).to_string()
-        )
-        .await
-        .status,
-        200
-    );
-    let six_del: Vec<_> = (0..6)
-        .map(|i| serde_json::json!({ "path": format!("projects/bulk{i}.md") }))
-        .collect();
-    let bulk_prop = t
-        .api(
-            "POST",
-            "/batch",
-            &[],
-            serde_json::json!({ "deletes": six_del, "message": "prune old scratch" }).to_string(),
-        )
-        .await;
-    assert_eq!(bulk_prop.status, 202, "{}", bulk_prop.body);
-    assert_eq!(bulk_prop.json()["required_approvals"], 2);
-    let rev_bulk = bulk_prop.json()["review_id"].as_str().unwrap().to_owned();
-
-    // First approval (muse): 1/2 -> still pending.
-    let v_b1 = t
-        .req(
-            "POST",
-            &format!("/reviews/{rev_bulk}/vote"),
-            &[
-                ("authorization", &muse_auth),
-                ("content-type", "application/json"),
-            ],
-            r#"{"decision":"approve"}"#,
-        )
-        .await;
-    assert_eq!(v_b1.status, 200);
-    assert_eq!(v_b1.json()["status"], "pending");
-    assert_eq!(v_b1.json()["approvals"], 1);
-    assert_eq!(
-        t.api("GET", "/fs/projects/bulk0.md", &[], "").await.status,
-        200
-    );
-
-    // Second approval (grok2): 2/2 with cross-provider -> commits all 6 deletes!
-    let v_b2 = t
-        .req(
-            "POST",
-            &format!("/reviews/{rev_bulk}/vote"),
-            &[
-                ("authorization", &grok2_auth),
-                ("content-type", "application/json"),
-            ],
-            r#"{"decision":"approve"}"#,
-        )
-        .await;
-    assert_eq!(v_b2.status, 200, "{}", v_b2.body);
-    assert_eq!(v_b2.json()["status"], "approved");
-    assert_eq!(
-        t.api("GET", "/fs/projects/bulk0.md", &[], "").await.status,
-        404
-    );
-
-    // 5. 24h timeout surfaces passively on Home and /reviews.
-    let slow = t
-        .api("PUT", "/fs/preferences/tea.md", &[], "Sencha\n")
-        .await;
-    assert_eq!(slow.status, 202);
-    let rev_slow = slow.json()["review_id"].as_str().unwrap().to_owned();
-    t.st.store
-        .set_review_created_at(&rev_slow, pas::now() - 25 * 3600)
-        .await
-        .unwrap();
-    let st_slow = t
-        .api("GET", &format!("/reviews/{rev_slow}/status"), &[], "")
-        .await;
-    assert_eq!(st_slow.json()["status"], "timed_out");
-    let home_after = t.req("GET", "/", &[("cookie", &admin)], "").await;
-    assert!(
-        home_after
-            .body
-            .contains("1 review(s) timed out waiting for peer agents (24h+)"),
-        "{}",
-        home_after.body
-    );
-
-    // 6. Stale base_sha on peer approval closes review as rejected (409) without clobbering main.
+    // 5. Stale base_sha on peer approval closes review as rejected (409) without clobbering main.
     let stale_prop = t
         .api("PUT", "/fs/preferences/coffee.md", &[], "Americano\n")
         .await;
     assert_eq!(stale_prop.status, 202);
     let rev_stale = stale_prop.json()["review_id"].as_str().unwrap().to_owned();
-    let csrf = csrf_from(
-        &t.req("GET", "/agents", &[("cookie", &admin)], "")
-            .await
-            .body,
-    );
     assert_eq!(
         t.req(
             "POST",
@@ -2603,11 +2496,13 @@ async fn canonical_layout_and_frontmatter_autofill() {
         t.api("GET", "/fs/legacy/old.md", &[], "").await.body,
         "legacy text\n"
     );
-    // Agent can move a legacy file into a canonical folder (single-agent org auto-commits).
+    // Agent can move a legacy file into a canonical folder (queues for review, then commits on approval).
     let mv = t
         .api("POST", "/fs/legacy/old.md?mv=projects/migrated.md", &[], "")
         .await;
-    assert_eq!(mv.status, 200, "{}", mv.body);
+    assert_eq!(mv.status, 202, "{}", mv.body);
+    let mv_rev = mv.json()["review_id"].as_str().unwrap().to_owned();
+    assert_eq!(t.owner_approve(&mv_rev).await.status, 200);
     assert_eq!(t.api("GET", "/fs/legacy/old.md", &[], "").await.status, 404);
     assert_eq!(
         t.api("GET", "/fs/projects/migrated.md", &[], "")

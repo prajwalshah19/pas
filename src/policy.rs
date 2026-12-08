@@ -3,13 +3,6 @@
 use crate::auth::Who;
 use crate::error::{ApiError, ApiResult};
 
-/// A single agent request changing or deleting more than this many existing files waits for peer review.
-pub const BULK_MODIFY_THRESHOLD: usize = 20;
-/// Deleting more than this many files in a single request counts as bulk destructive (2-peer quorum when available).
-pub const BULK_DELETE_THRESHOLD: usize = 5;
-/// After 24 hours without reaching quorum, a pending review surfaces passively on `/reviews` and Home.
-pub const REVIEW_TIMEOUT_SECS: i64 = 24 * 3600;
-
 /// Root instruction files (`README.md` and `AGENTS.md`) that only the owner can mutate.
 /// Nested hubs like `people/README.md` or `sources/google-drive/README.md` are not root files.
 pub fn is_owner_only(path: &str) -> bool {
@@ -17,7 +10,7 @@ pub fn is_owner_only(path: &str) -> bool {
         && (path.eq_ignore_ascii_case("README.md") || path.eq_ignore_ascii_case("AGENTS.md"))
 }
 
-/// High-impact paths where any agent create, edit, move, or delete waits for owner review.
+/// High-impact paths where any agent create, edit, move, or delete waits for review.
 pub fn is_review_protected_path(path: &str) -> bool {
     path == "profile.md" || path.starts_with("preferences/")
 }
@@ -59,7 +52,7 @@ pub fn check_agent_paths(who: &Who, paths: &[&str]) -> ApiResult<()> {
 }
 
 /// Checks root instruction protection AND canonical layout for agent write targets
-/// (`PUT`, `mv` destination, and `POST /batch` writes). Deletes and `mv` sources only need
+/// (`PUT`, move destination, and `POST /batch` writes). Deletes and move sources only need
 /// `check_agent_paths` so agents can clean up legacy non-canonical paths.
 pub fn check_agent_write_paths(who: &Who, paths: &[&str]) -> ApiResult<()> {
     check_agent_paths(who, paths)?;
@@ -85,11 +78,11 @@ pub struct ProposedChange<'a> {
     pub path: &'a str,
     pub is_delete: bool,
     pub is_move: bool,
-    pub existed_before: bool,
 }
 
-/// Reasons an agent write must wait for owner review. Empty means the write can commit directly.
-/// Owner writes always return empty.
+/// One review rule: protected paths (`profile.md`, `preferences/`), deletes, and moves
+/// proposed by an agent require one approval from any other agent or the owner.
+/// Empty means the write can commit directly. Owner writes always return empty.
 pub fn review_reasons(who: &Who, items: &[ProposedChange<'_>]) -> Vec<String> {
     if matches!(who, Who::Owner) {
         return Vec::new();
@@ -114,53 +107,7 @@ pub fn review_reasons(who: &Who, items: &[ProposedChange<'_>]) -> Vec<String> {
         reasons.push("changes preferences/".into());
     }
 
-    let existing_touched = items.iter().filter(|i| i.existed_before).count();
-    if existing_touched > BULK_MODIFY_THRESHOLD {
-        reasons.push(format!(
-            "changes {existing_touched} existing files (over {BULK_MODIFY_THRESHOLD})"
-        ));
-    }
-
     reasons
-}
-
-/// True when a request changes >20 existing files or deletes >5 files (bulk destructive tier).
-pub fn is_bulk_destructive(items: &[ProposedChange<'_>]) -> bool {
-    let existing_touched = items.iter().filter(|i| i.existed_before).count();
-    let deletes = items.iter().filter(|i| i.is_delete && !i.is_move).count();
-    existing_touched > BULK_MODIFY_THRESHOLD || deletes > BULK_DELETE_THRESHOLD
-}
-
-/// Peer consensus quorum for a high-impact agent write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Quorum {
-    pub required_approvals: i64,
-    pub require_cross_provider: bool,
-}
-
-/// Compute the required peer quorum given the author's provider and the providers of all other
-/// active agents in the org.
-///
-/// Returns `None` for a single-agent org (`peer_providers.is_empty()`), meaning the write
-/// auto-commits directly rather than waiting for the human owner.
-pub fn quorum_for_peers(
-    author_provider: &str,
-    peer_providers: &[&str],
-    bulk_destructive: bool,
-) -> Option<Quorum> {
-    if peer_providers.is_empty() {
-        return None;
-    }
-    let required_approvals = if bulk_destructive && peer_providers.len() >= 2 {
-        2
-    } else {
-        1
-    };
-    let require_cross_provider = peer_providers.iter().any(|p| *p != author_provider);
-    Some(Quorum {
-        required_approvals,
-        require_cross_provider,
-    })
 }
 
 #[cfg(test)]
@@ -193,115 +140,44 @@ mod tests {
     }
 
     #[test]
-    fn review_triggers_match_high_impact_rules() {
+    fn review_triggers_match_single_rule() {
         let a = agent();
-        // Routine create / edit lands directly.
-        assert!(
-            review_reasons(
-                &a,
-                &[ProposedChange {
-                    path: "people/mom.md",
-                    is_delete: false,
-                    is_move: false,
-                    existed_before: true,
-                }]
-            )
-            .is_empty()
-        );
-        // Brand-new create under preferences/ still requires review.
-        assert_eq!(
-            review_reasons(
-                &a,
-                &[ProposedChange {
-                    path: "preferences/coffee.md",
-                    is_delete: false,
-                    is_move: false,
-                    existed_before: false,
-                }]
-            ),
-            vec!["changes preferences/"]
-        );
-        // Bulk new creates (e.g. 50-file import) land directly.
-        let imports: Vec<ProposedChange<'_>> = (0..50)
+        // Routine creates and edits land directly regardless of batch size.
+        let many: Vec<ProposedChange<'_>> = (0..25)
             .map(|_| ProposedChange {
-                path: "sources/drive/doc.md",
+                path: "projects/a.md",
                 is_delete: false,
                 is_move: false,
-                existed_before: false,
             })
             .collect();
-        assert!(review_reasons(&a, &imports).is_empty());
-        // 20 existing edits land directly; 21 triggers review.
-        let twenty: Vec<ProposedChange<'_>> = (0..20)
-            .map(|_| ProposedChange {
-                path: "notes/x.md",
+        assert!(review_reasons(&a, &many).is_empty());
+
+        // Protected paths, deletes, and moves trigger review.
+        for item in [
+            ProposedChange {
+                path: "profile.md",
                 is_delete: false,
                 is_move: false,
-                existed_before: true,
-            })
-            .collect();
-        assert!(review_reasons(&a, &twenty).is_empty());
-        let twenty_one: Vec<ProposedChange<'_>> = (0..21)
-            .map(|_| ProposedChange {
-                path: "notes/x.md",
+            },
+            ProposedChange {
+                path: "preferences/writing.md",
                 is_delete: false,
                 is_move: false,
-                existed_before: true,
-            })
-            .collect();
-        assert_eq!(
-            review_reasons(&a, &twenty_one),
-            vec!["changes 21 existing files (over 20)"]
-        );
-        // Owner never triggers review.
-        assert!(review_reasons(&Who::Owner, &twenty_one).is_empty());
-    }
-
-    #[test]
-    fn peer_quorum_scales_with_peers_and_provider_diversity() {
-        // Single-agent org auto-commits directly.
-        assert_eq!(quorum_for_peers("instinct", &[], false), None);
-        assert_eq!(quorum_for_peers("instinct", &[], true), None);
-
-        // 2-agent org (1 peer) always needs 1 approval; cross-provider required if peer differs.
-        assert_eq!(
-            quorum_for_peers("instinct", &["muse"], false),
-            Some(Quorum {
-                required_approvals: 1,
-                require_cross_provider: true,
-            })
-        );
-        assert_eq!(
-            quorum_for_peers("instinct", &["muse"], true),
-            Some(Quorum {
-                required_approvals: 1,
-                require_cross_provider: true,
-            })
-        );
-
-        // 3+ agent org (2+ peers): 1 for normal high-impact, 2 for bulk destructive.
-        assert_eq!(
-            quorum_for_peers("instinct", &["instinct", "muse"], false),
-            Some(Quorum {
-                required_approvals: 1,
-                require_cross_provider: true,
-            })
-        );
-        assert_eq!(
-            quorum_for_peers("instinct", &["instinct", "muse"], true),
-            Some(Quorum {
-                required_approvals: 2,
-                require_cross_provider: true,
-            })
-        );
-        // Same-provider peers only: cross-provider not required.
-        assert_eq!(
-            quorum_for_peers("other", &["other", "other"], true),
-            Some(Quorum {
-                required_approvals: 2,
-                require_cross_provider: false,
-            })
-        );
+            },
+            ProposedChange {
+                path: "people/old.md",
+                is_delete: true,
+                is_move: false,
+            },
+            ProposedChange {
+                path: "people/new.md",
+                is_delete: false,
+                is_move: true,
+            },
+        ] {
+            assert!(!review_reasons(&a, &[item]).is_empty());
+            assert!(review_reasons(&Who::Owner, &[item]).is_empty());
+        }
     }
 
     #[test]
@@ -311,24 +187,24 @@ mod tests {
             "profile.md",
             "INDEX.md",
             "people/mom.md",
-            "projects/career.md",
-            "preferences/coffee.md",
-            "places/austin.md",
+            "projects/pas.md",
+            "preferences/food.md",
+            "places/home.md",
             "accounts/github.md",
             "timeline/2026-11.md",
-            "threads/import-plan.md",
-            "sources/google-drive/career/resume.pdf",
+            "threads/handoff.md",
+            "sources/google-drive/doc.pdf",
         ] {
             assert!(check_agent_write_paths(&a, &[ok]).is_ok(), "{ok}");
         }
         for bad in [
             "context-sources.md",
+            "notes/foo.md",
             "career/README.md",
             "context/coverage.md",
-            "random.md",
+            "general/notes.md",
         ] {
             assert!(check_agent_write_paths(&a, &[bad]).is_err(), "{bad}");
-            // Owner is unrestricted.
             assert!(
                 check_agent_write_paths(&Who::Owner, &[bad]).is_ok(),
                 "{bad}"

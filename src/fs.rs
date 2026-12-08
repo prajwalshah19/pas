@@ -7,7 +7,7 @@
 
 use crate::auth::{Principal, Who};
 use crate::error::{ApiError, ApiResult};
-use crate::policy::{ProposedChange, Quorum};
+use crate::policy::ProposedChange;
 use crate::repo::{
     Author, Change, CommitOutcome, Entry, EntryKind, FileBlob, RepoRef, as_text, git_blob_sha,
 };
@@ -387,32 +387,6 @@ async fn save_idempotency_if_key(
 }
 
 /// Returns `Some((reasons, quorum, bulk))` when an agent write must stage for peer review.
-async fn resolve_peer_quorum(
-    st: &Shared,
-    p: &Principal,
-    proposed: &[ProposedChange<'_>],
-) -> ApiResult<Option<(Vec<String>, Quorum, bool)>> {
-    let reasons = crate::policy::review_reasons(&p.who, proposed);
-    if reasons.is_empty() {
-        return Ok(None);
-    }
-    let Who::Agent {
-        id: author_id,
-        provider: author_provider,
-        ..
-    } = &p.who
-    else {
-        unreachable!("policy::review_reasons always returns empty for Owner");
-    };
-    let peers = st.store.active_peers(&p.org.id, author_id).await?;
-    let peer_providers: Vec<&str> = peers.iter().map(|a| a.provider.as_str()).collect();
-    let bulk = crate::policy::is_bulk_destructive(proposed);
-    Ok(
-        crate::policy::quorum_for_peers(author_provider, &peer_providers, bulk)
-            .map(|q| (reasons, q, bulk)),
-    )
-}
-
 fn agent_trailer(p: &Principal) -> String {
     match &p.who {
         Who::Owner => format!("PAS-Owner: {}", p.org.id),
@@ -589,7 +563,6 @@ async fn evaluate_single_against_head<'a>(
                     path: path.as_str(),
                     is_delete: false,
                     is_move: false,
-                    existed_before: !created,
                 }],
                 stage_items: vec![StageItem {
                     path: path.to_string(),
@@ -631,7 +604,6 @@ fn evaluate_single_delete<'a>(
             path: path.as_str(),
             is_delete: true,
             is_move: false,
-            existed_before: true,
         }],
         stage_items: vec![StageItem {
             path: path.to_string(),
@@ -685,13 +657,11 @@ async fn evaluate_single_move<'a>(
                 path: to.as_str(),
                 is_delete: false,
                 is_move: true,
-                existed_before: false,
             },
             ProposedChange {
                 path: path.as_str(),
                 is_delete: true,
                 is_move: true,
-                existed_before: true,
             },
         ],
         stage_items: vec![
@@ -786,7 +756,8 @@ async fn try_single_write_attempt(
             SingleEval::Apply(plan) => plan,
         };
     let message = format!("{}: {}\n\n{trailer}", p.display_name(), plan.summary);
-    if let Some((reasons, quorum, bulk)) = resolve_peer_quorum(st, p, &plan.proposed).await? {
+    let reasons = crate::policy::review_reasons(&p.who, &plan.proposed);
+    if !reasons.is_empty() {
         let (status, body) = crate::review::enqueue(
             st,
             p,
@@ -795,8 +766,6 @@ async fn try_single_write_attempt(
             prep.op.verb(),
             &plan.summary,
             &reasons,
-            quorum,
-            bulk,
             prep.proposer_reason.as_deref(),
             &message,
             &plan.stage_items,
@@ -1419,18 +1388,17 @@ async fn maybe_enqueue_batch(
             path: prep.writes[i].path.as_str(),
             is_delete: false,
             is_move: false,
-            existed_before: tree.contains_key(prep.writes[i].path.as_str()),
         })
         .collect();
     proposed.extend(prep.deletes.iter().map(|(path, _)| ProposedChange {
         path: path.as_str(),
         is_delete: true,
         is_move: false,
-        existed_before: true,
     }));
-    let Some((reasons, quorum, bulk)) = resolve_peer_quorum(st, p, &proposed).await? else {
+    let reasons = crate::policy::review_reasons(&p.who, &proposed);
+    if reasons.is_empty() {
         return Ok(None);
-    };
+    }
     let stage_items = build_batch_stage_items(prep, tree, eff_write_indices);
     let mut extra = serde_json::Map::new();
     extra.insert("written".into(), json!(prep.written_json));
@@ -1456,8 +1424,6 @@ async fn maybe_enqueue_batch(
         "batch",
         &summary,
         &reasons,
-        quorum,
-        bulk,
         prep.proposer_reason.as_deref(),
         &prep.commit_message,
         &stage_items,

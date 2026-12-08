@@ -167,8 +167,6 @@ fn inject_pending_into_body(pending: &[Review], head: &str, content_type: &str, 
                         "summary": r.summary,
                         "reasons": r.reason_list(),
                         "proposer_reason": r.proposer_reason,
-                        "required_approvals": r.required_approvals,
-                        "require_cross_provider": r.require_cross_provider != 0,
                         "peer_url": format!("/reviews/{}/peer", r.id),
                         "vote_url": format!("/reviews/{}/vote", r.id),
                     }))

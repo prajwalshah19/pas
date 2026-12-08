@@ -654,13 +654,16 @@ impl Sim {
             return;
         }
         let rev = &pending[self.rng.gen_range(pending.len())];
-        let approve = self.rng.chance(2, 3);
-        let uri = if approve {
-            format!("/reviews/{}/approve", rev.id)
+        let decision = if self.rng.chance(2, 3) {
+            "approve"
         } else {
-            format!("/reviews/{}/reject", rev.id)
+            "reject"
         };
-        let body = format!("csrf={}&note=dst-owner-{step}", self.owner_csrf);
+        let uri = format!("/reviews/{}/vote", rev.id);
+        let body = format!(
+            "csrf={}&decision={decision}&reason=dst-owner-{step}",
+            self.owner_csrf
+        );
         let req = Request::builder()
             .method("POST")
             .uri(&uri)
@@ -671,7 +674,7 @@ impl Sim {
             .unwrap();
         let (st, txt) = self.req(req).await;
         self.history_log
-            .push(format!("step {step}: OWNER {uri} -> {st}"));
+            .push(format!("step {step}: OWNER VOTE({decision}) {uri} -> {st}"));
         if st == StatusCode::OK
             && let Ok(v) = serde_json::from_str::<Value>(&txt)
             && let Some(c) = v["cursor"].as_str()
@@ -1073,11 +1076,11 @@ async fn committing_lease_crash_recovery() {
         .unwrap();
     let approve_req = Request::builder()
         .method("POST")
-        .uri(format!("/reviews/{rev_id}/approve"))
+        .uri(format!("/reviews/{rev_id}/vote"))
         .header("cookie", &sim.owner_cookie)
         .header("content-type", "application/x-www-form-urlencoded")
         .header("accept", "application/json")
-        .body(Body::from(format!("csrf={}", sim.owner_csrf)))
+        .body(Body::from(format!("csrf={}&decision=approve", sim.owner_csrf)))
         .unwrap();
     let (st2, txt2) = sim.req(approve_req).await;
     assert_eq!(
