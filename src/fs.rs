@@ -329,13 +329,6 @@ pub fn prepare_content(bytes: Vec<u8>) -> ApiResult<(Vec<u8>, Vec<crate::secrets
     }
 }
 
-fn today_utc(now: i64) -> String {
-    crate::views::fmt_time(now)
-        .get(..10)
-        .unwrap_or("1970-01-01")
-        .to_owned()
-}
-
 /// Check idempotency replay and hourly write rate limit. Returns `Some(cached)` on replay.
 async fn check_idempotency_and_rate(
     st: &Shared,
@@ -470,7 +463,6 @@ async fn record_direct_commit(
 struct PreparedSingle {
     op: WriteOp,
     masked: Vec<crate::secrets::Masked>,
-    frontmatter_filled: Vec<&'static str>,
     request_sig: String,
     proposer_reason: Option<String>,
 }
@@ -504,21 +496,9 @@ async fn prepare_single_write(
             .await;
         return Err(e);
     }
-    let (op, masked, frontmatter_filled) = match op {
+    let (op, masked) = match op {
         WriteOp::Put(content) => match prepare_content(content) {
-            Ok((content, masked)) => {
-                let (content, fm) = if matches!(p.who, Who::Agent { .. }) {
-                    crate::policy::ensure_frontmatter(
-                        path.as_str(),
-                        &p.actor(),
-                        &today_utc(st.now()),
-                        content,
-                    )
-                } else {
-                    (content, Vec::new())
-                };
-                (WriteOp::Put(content), masked, fm)
-            }
+            Ok((content, masked)) => (WriteOp::Put(content), masked),
             Err(e) => {
                 st.store
                     .audit(
@@ -533,7 +513,7 @@ async fn prepare_single_write(
                 return Err(e);
             }
         },
-        other => (other, Vec::new(), Vec::new()),
+        other => (other, Vec::new()),
     };
     if let WriteOp::Move(to) = &op
         && to == path
@@ -550,7 +530,6 @@ async fn prepare_single_write(
     Ok(PreparedSingle {
         op,
         masked,
-        frontmatter_filled,
         request_sig,
         proposer_reason: sanitize_reason(proposer_reason),
     })
@@ -598,7 +577,6 @@ async fn evaluate_single_against_head<'a>(
             extra.insert("sha".into(), json!(git_blob_sha(content)));
             extra.insert("binary".into(), json!(as_text(content).is_none()));
             extra.insert("masked".into(), json!(prep.masked));
-            extra.insert("frontmatter_filled".into(), json!(prep.frontmatter_filled));
             let created = current.is_none();
             Ok(SingleEval::Apply(SinglePlan {
                 changes: vec![Change {
@@ -756,7 +734,6 @@ fn single_commit_body(
                 "sha": git_blob_sha(content),
                 "binary": as_text(content).is_none(),
                 "masked": prep.masked,
-                "frontmatter_filled": prep.frontmatter_filled,
                 "cursor": sha,
             }),
         ),
@@ -1119,7 +1096,6 @@ struct PreparedBatchWrite {
     bytes: Vec<u8>,
     if_match: Option<String>,
     masked: Vec<crate::secrets::Masked>,
-    fm_filled: Vec<&'static str>,
 }
 
 struct PreparedBatch {
@@ -1162,8 +1138,6 @@ async fn prepare_batch(
             "at most {BATCH_MAX_ITEMS} files per batch"
         )));
     }
-    let today = today_utc(st.now());
-    let actor = p.actor();
     let mut writes = Vec::with_capacity(req.writes.len());
     let mut total = 0usize;
     let mut binaries = 0usize;
@@ -1174,11 +1148,6 @@ async fn prepare_batch(
             ApiError::TooLarge(m) => ApiError::TooLarge(format!("{path}: {m}")),
             other => other,
         })?;
-        let (bytes, fm_filled) = if matches!(p.who, Who::Agent { .. }) {
-            crate::policy::ensure_frontmatter(path.as_str(), &actor, &today, bytes)
-        } else {
-            (bytes, Vec::new())
-        };
         if as_text(&bytes).is_none() {
             binaries += 1;
         }
@@ -1188,7 +1157,6 @@ async fn prepare_batch(
             bytes,
             if_match: w.if_match.map(|m| m.trim_matches('"').to_owned()),
             masked,
-            fm_filled,
         });
     }
     if binaries > BATCH_MAX_BINARIES {
@@ -1304,7 +1272,6 @@ fn finalize_prepared_batch(
                 "sha": git_blob_sha(&w.bytes),
                 "binary": as_text(&w.bytes).is_none(),
                 "masked": w.masked,
-                "frontmatter_filled": w.fm_filled,
             })
         })
         .collect();

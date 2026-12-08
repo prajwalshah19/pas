@@ -9,7 +9,8 @@ use axum::extract::{Query, State};
 use axum::response::Response;
 use serde::Deserialize;
 
-pub const VERSION: &str = "2026-12-02.1";
+/// Monotonic integer protocol version published in README.md and GET /whoami.
+pub const PROTOCOL_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignIn {
@@ -56,7 +57,7 @@ Please connect to it and sync both ways:\n\n\
 
 pub fn import(url: &str, source: &str, origin: &str) -> String {
     format!(
-        "PAS import · v{VERSION}\n\n\
+        "PAS import · protocol v{PROTOCOL_VERSION}\n\n\
 Import {source} into my PAS memory at {url} as a full replacement: PAS must end up holding the\n\
 originals, not summaries of them. Sign in the way you normally do. Read {url}/fs/README.md first: it is\n\
 the contract for paths, frontmatter, binaries, and limits.\n\n\

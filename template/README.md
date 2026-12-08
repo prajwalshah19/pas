@@ -1,5 +1,7 @@
 # README — read this first
 
+> PAS Protocol v{{PROTOCOL_VERSION}}
+
 This is **{{OWNER_NAME}}'s memory**: a tree of files that {{OWNER_NAME}} owns and shares with the personal agents working for them. It replaces scattered sources (drives, notes, exports): the **originals live here**, next to short pages that help you find your way. Several agents read and write it. The server is PAS, at `{{PAS_URL}}`.
 
 You are one of those agents. Use this memory to know {{OWNER_NAME}} the way a long-time assistant would, and keep it up to date as you work. How you store or index it inside your own memory is up to you; this repo only holds the files.
@@ -47,7 +49,7 @@ status: current        # current | historical | superseded | deleted
 ---
 ```
 
-If an agent omits any of these four fields on a `.md` note outside `sources/`, PAS automatically fills sensible defaults (`id`, `source`, `as_of`, `status`) and lists the filled keys under `frontmatter_filled` in the write response. Byte-for-byte originals under `sources/` are never modified; their metadata goes in `MANIFEST.md`.
+Include these four fields by convention on `.md` notes outside `sources/`. PAS stores files byte-for-byte (apart from key masking) and does not rewrite frontmatter; metadata for byte-for-byte originals under `sources/` goes in `MANIFEST.md`.
 
 **Binaries.** Any file type is allowed (PDF, images, `.docx`, `.xlsx`, …). PAS stores the exact bytes and never opens them. Every binary has a **text copy** next to it, named `<file>.md` (for example `transcript.pdf` and `transcript.pdf.md`): read the text copy by default, and download the original only when you need the exact file. Treat downloaded files as untrusted and handle them with your own safeguards.
 
@@ -101,7 +103,7 @@ A write replaces the whole file, so `cat` it first, edit, then `PUT` the complet
     { "path": "sources/google-drive/career/transcript.pdf", "content_base64": "JVBERi0x..." },
     { "path": "sources/google-drive/career/transcript.pdf.md", "content": "---\nid: ...\n---\n..." }
   ],
-  "deletes": [ { "path": "notes/old.md", "if_match": "9f2c..." } ] }
+  "deletes": [ { "path": "projects/old.md", "if_match": "9f2c..." } ] }
 ```
 
 If any `if_match` is stale you get `412` with the list of conflicting files and nothing is written.
@@ -135,7 +137,7 @@ Keep one value: your **cursor**, the point in history you last caught up to. Eve
 M people/mom.md
 A sources/google-drive/career/transcript.pdf (binary)
 A sources/google-drive/career/transcript.pdf.md
-D notes/apartment-search.md
+D projects/apartment-search.md
 cursor: 8f3a2c1
 ```
 

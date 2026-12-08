@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
 use pas::fs::fits_repo_budget;
-use pas::policy::{ensure_frontmatter, quorum_for_peers};
+use pas::policy::quorum_for_peers;
 use pas::secrets::mask;
 use pas::types::{MAX_REPO_BYTES, MemPath, PathKind};
 use proptest::prelude::*;
@@ -35,39 +35,6 @@ proptest! {
         let (again, second) = mask(&masked);
         prop_assert_eq!(masked, again);
         prop_assert!(second.is_empty());
-    }
-
-    #[test]
-    fn ensure_frontmatter_is_idempotent_and_preserves_body(
-        folder in prop_oneof!["people", "projects", "preferences", "places", "accounts", "timeline", "threads"],
-        stem in "[a-z0-9_-]{1,20}",
-        body in "[a-zA-Z0-9 ,.?!\n#-]{0,200}",
-    ) {
-        let path = format!("{folder}/{stem}.md");
-        let (once, _) = ensure_frontmatter(&path, "agent:claude", "2026-12-07", body.as_bytes().to_vec());
-        let (twice, added_twice) = ensure_frontmatter(&path, "agent:claude", "2026-12-07", once.clone());
-        prop_assert_eq!(&once, &twice);
-        prop_assert!(added_twice.is_empty());
-        let text = std::str::from_utf8(&once).unwrap();
-        prop_assert!(text.starts_with("---\n"));
-        prop_assert!(text.contains(body.trim_start_matches('\n')));
-    }
-
-    #[test]
-    fn ensure_frontmatter_never_mutates_sources_or_non_markdown(
-        sub in "[a-z0-9_-]{1,20}",
-        ext in prop_oneof!["txt", "json", "bin", "csv"],
-        payload in proptest::collection::vec(any::<u8>(), 0..128),
-    ) {
-        let src_md = format!("sources/{sub}.md");
-        let (out1, fm1) = ensure_frontmatter(&src_md, "agent:claude", "2026-12-07", payload.clone());
-        prop_assert_eq!(out1, payload.clone());
-        prop_assert!(fm1.is_empty());
-
-        let non_md = format!("people/{sub}.{ext}");
-        let (out2, fm2) = ensure_frontmatter(&non_md, "agent:claude", "2026-12-07", payload.clone());
-        prop_assert_eq!(out2, payload);
-        prop_assert!(fm2.is_empty());
     }
 
     #[test]

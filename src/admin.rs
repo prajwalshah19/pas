@@ -225,7 +225,7 @@ pub async fn github_callback(
 
     let s = st
         .store
-        .create_session("admin", &org.id, "full", ADMIN_SESSION_TTL, false)
+        .create_session("admin", &org.id, ADMIN_SESSION_TTL, false)
         .await?;
     let jar = jar.add(session_cookie(
         s.token,
@@ -374,8 +374,8 @@ pub async fn upgrade_readme(
             content: Some(readme.clone()),
         }];
         let msg = format!(
-            "pas: update README to template v{}",
-            crate::prompts::VERSION
+            "pas: update README to protocol v{}",
+            crate::prompts::PROTOCOL_VERSION
         );
         if let CommitOutcome::Committed(sha) = st
             .backend
@@ -419,7 +419,7 @@ pub async fn dev_login(State(st): State<Shared>, jar: CookieJar) -> ApiResult<Re
         .ok_or(ApiError::NotFound)?;
     let s = st
         .store
-        .create_session("admin", &org.id, "full", ADMIN_SESSION_TTL, false)
+        .create_session("admin", &org.id, ADMIN_SESSION_TTL, false)
         .await?;
     let jar = jar.add(session_cookie(
         s.token,
@@ -660,10 +660,7 @@ pub async fn create_agent(
     axum::Form(f): axum::Form<NewAgentForm>,
 ) -> ApiResult<Response> {
     p.check_csrf(Some(&f.csrf))?;
-    let provider = f.provider.as_deref().unwrap_or("other");
-    if !crate::types::PROVIDERS.iter().any(|p| p.id == provider) {
-        return Err(ApiError::Unprocessable("Unknown agent type".into()));
-    }
+    let provider = crate::types::normalize_agent_type(f.provider.as_deref());
     let name = AgentName::parse(&f.name)?;
     if st
         .store
@@ -679,7 +676,7 @@ pub async fn create_agent(
     let username = format!("{}@{}", name.as_str(), p.org.slug);
     let (password, hash) = new_credentials();
     st.store
-        .create_agent(&p.org.id, name.as_str(), provider, Some(&hash))
+        .create_agent(&p.org.id, name.as_str(), &provider, Some(&hash))
         .await?;
     st.store
         .audit(
@@ -693,7 +690,7 @@ pub async fn create_agent(
         .await;
     let prompt = onboarding(&st, &p.org.slug, name.as_str(), SignIn::Vault);
     Ok(credential_response(views::Credentials {
-        provider,
+        provider: &provider,
         username: Some(&username),
         password: Some(&password),
         api_key: None,

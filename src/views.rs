@@ -386,7 +386,7 @@ pub fn setup(v: SetupView) -> Markup {
             }
             @if v.org.repo_full_name.is_some() {
                 h2 { "README" }
-                p { "Replace your repo's README.md with the latest PAS template (v" (crate::prompts::VERSION) "). It's one commit by " code { "pas" } "; git keeps the old version." }
+                p { "Replace your repo's README.md with the latest PAS template (protocol v" (crate::prompts::PROTOCOL_VERSION) "). It's one commit by " code { "pas" } "; git keeps the old version." }
                 form method="post" action="/setup/readme" {
                     input type="hidden" name="csrf" value=(v.csrf);
                     button { "Update README.md to the latest template" }
@@ -427,7 +427,7 @@ pub fn agents_page(
                 @for a in agents {
                     tr {
                         td { (a.name) @if a.revoked_at.is_some() { " (revoked)" } }
-                        td { (crate::types::provider(&a.provider).label) }
+                        td { (a.provider) }
                         td { code { (a.name) "@" (slug) } }
                         @match syncs.get(&a.name) {
                             Some((first, last)) => {
@@ -451,10 +451,7 @@ pub fn agents_page(
             h2 { "Add an agent" }
             form method="post" action="/agents" {
                 input type="hidden" name="csrf" value=(csrf);
-                p { label { "Agent type " select name="provider" required {
-                    option value="" selected disabled { "Choose a type" }
-                    @for p in crate::types::PROVIDERS { option value=(p.id) { (p.label) } }
-                } } }
+                p { label { "Agent type " input name="provider" placeholder="e.g. Claude, Grok, Muse"; } }
                 p { label { "Name " input name="name" placeholder="e.g. marley" required; } }
                 p { button { "Create" } }
             }
@@ -505,54 +502,33 @@ fn corner_copy(id: &str, label: &str) -> Markup {
 
 fn handoff(provider: &str, contact: Option<&str>, line: &str, prompt: &str) -> Markup {
     html! {
-                h2 { "Agent onboarding message" }
-                p { "Send this to your agent—it contains no secrets and will prompt you to save the login in its vault first. If the agent asks you to confirm before connecting, reply yes." }
-                div class="copy-box taper" {
-                    pre id="full-prompt" { (prompt) }
-                    (corner_copy("full-prompt", "Copy onboarding prompt"))
-                }
-                @let p = crate::types::provider(provider);
-                @if p.id == "grok" {
-                    a href=(format!("https://cursor.com/grok-bot/link/v1/prompt?text={}", urlencoding::encode(line))) target="_blank" rel="noopener noreferrer" data-copy="full-prompt" { "Open draft in primary Grok Bot ↗" }
-                } @else if let (Some(number), Some(channel)) = (contact, p.texts) {
-                    @match channel {
-                        crate::types::Channel::Sms => {
-                            a href=(format!("sms:{number}&body={}", urlencoding::encode(line))) data-copy="full-prompt" { "Text " (p.label) " ↗" }
-                            p { "Opens Messages to your " (p.label) " and copies the full prompt. Nothing is sent automatically." }
-                        }
-                        crate::types::Channel::WhatsApp => {
-                            a href=(format!("https://wa.me/{}?text={}", number.trim_start_matches('+'), urlencoding::encode(line))) target="_blank" rel="noopener noreferrer" data-copy="full-prompt" { "Message " (p.label) " on WhatsApp ↗" }
-                            p { "Opens your " (p.label) " chat in WhatsApp and copies the full prompt. Nothing is sent automatically." }
-                        }
-                    }
-                } @else if p.texts.is_some() && p.web.is_none() {
-                    p { "Save your " (p.label) "'s number on its Manage page to text it from here. Each " (p.label) " has its own number." }
-                } @else if let Some(url) = p.web {
-                    a href=(url) target="_blank" rel="noopener noreferrer" data-copy="full-prompt" { "Copy and open " (p.label) " ↗" }
-                    p { "Paste the copied prompt in your " (p.label) " chat. Nothing is sent automatically." }
-                }
-                details {
-                    summary { "Short link (if your agent prefers opening a URL)" }
-                    div class="copy-box" {
-                        pre id="handoff" { (line) }
-                        (corner_copy("handoff", "Copy short link"))
-                    }
-                }
-            p id="copy-status" role="status" {}
-            script { (PreEscaped(COPY_SCRIPT)) }
+        h2 { "Agent onboarding message" }
+        p { "Send this to your agent (" (provider) ")—it contains no secrets and will prompt you to save the login in its vault first. If the agent asks you to confirm before connecting, reply yes." }
+        div class="copy-box taper" {
+            pre id="full-prompt" { (prompt) }
+            (corner_copy("full-prompt", "Copy onboarding prompt"))
+        }
+        @if let Some(number) = contact {
+            a href=(format!("sms:{number}&body={}", urlencoding::encode(line))) data-copy="full-prompt" { "Text " (provider) " ↗" }
+            p { "Opens Messages to " (provider) " and copies the full prompt. Nothing is sent automatically." }
+        }
+        details {
+            summary { "Short link (if your agent prefers opening a URL)" }
+            div class="copy-box" {
+                pre id="handoff" { (line) }
+                (corner_copy("handoff", "Copy short link"))
+            }
+        }
+        p id="copy-status" role="status" {}
+        script { (PreEscaped(COPY_SCRIPT)) }
     }
 }
 
 fn contact_form(agent: &Agent, csrf: &str) -> Markup {
-    let p = crate::types::provider(&agent.provider);
-    let channel = match p.texts {
-        Some(crate::types::Channel::WhatsApp) => "WhatsApp number",
-        _ => "number",
-    };
     html! {
         form method="post" action={ "/agents/" (agent.id) "/contact" } {
             input type="hidden" name="csrf" value=(csrf);
-            p { label { "Your " (p.label) "'s " (channel) " " input name="contact" type="tel" autocomplete="off" placeholder="+1 415 555 0100" value=(agent.contact.as_deref().unwrap_or("")); }
+            p { label { "Contact number (optional) " input name="contact" type="tel" autocomplete="off" placeholder="+1 415 555 0100" value=(agent.contact.as_deref().unwrap_or("")); }
                 " " button { "Save" } }
         }
     }
@@ -594,7 +570,7 @@ pub fn manage_agent(agent: &Agent, csrf: &str, line: &str, prompt: &str) -> Mark
                 p.note { "This agent was revoked on " (fmt_time(revoked)) " UTC." }
             } @else {
                 (handoff(&agent.provider, agent.contact.as_deref(), line, prompt))
-                @if crate::types::provider(&agent.provider).texts.is_some() { (contact_form(agent, csrf)) }
+                (contact_form(agent, csrf))
                 h2 { "Manage" }
                 form method="post" action={ "/agents/" (agent.id) "/key" } { input type="hidden" name="csrf" value=(csrf); button { "New API key" } }
                 form method="post" action={ "/agents/" (agent.id) "/reset" } { input type="hidden" name="csrf" value=(csrf); button { "New password" } }

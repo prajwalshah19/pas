@@ -48,8 +48,6 @@ pub struct Agent {
     pub provider: String,
     pub contact: Option<String>,
     pub password_hash: Option<String>,
-    pub totp_secret: Option<Vec<u8>>,
-    pub last_bundle_cursor: Option<String>,
     pub created_at: i64,
     pub revoked_at: Option<i64>,
 }
@@ -59,7 +57,6 @@ pub struct Session {
     pub id_hash: Vec<u8>,
     pub kind: String,
     pub subject_id: String,
-    pub scope: String,
     pub sliding: i64,
     pub csrf: String,
     pub expires_at: i64,
@@ -414,7 +411,7 @@ impl Store {
         password_hash: Option<&str>,
     ) -> sqlx::Result<Agent> {
         let id = new_id("agt");
-        sqlx::query("insert into agents (id, org_id, name, provider, password_hash, totp_secret, created_at) values (?,?,?,?,?,null,?)")
+        sqlx::query("insert into agents (id, org_id, name, provider, password_hash, created_at) values (?,?,?,?,?,?)")
             .bind(&id)
             .bind(org_id)
             .bind(name)
@@ -461,18 +458,16 @@ impl Store {
 
     pub async fn set_credentials(&self, agent_id: &str, password_hash: &str) -> sqlx::Result<()> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("update agents set password_hash = ?, totp_secret = null where id = ?")
+        sqlx::query("update agents set password_hash = ? where id = ?")
             .bind(password_hash)
             .bind(agent_id)
             .execute(&mut *tx)
             .await?;
         // New credentials end existing browser sessions.
-        sqlx::query(
-            "delete from sessions where kind = 'agent' and subject_id = ? and scope = 'full'",
-        )
-        .bind(agent_id)
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("delete from sessions where kind = 'agent' and subject_id = ?")
+            .bind(agent_id)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await
     }
 
@@ -534,18 +529,16 @@ impl Store {
         &self,
         kind: &str,
         subject_id: &str,
-        scope: &str,
         ttl: i64,
         sliding: bool,
     ) -> sqlx::Result<NewSession> {
         let token = crate::crypto::random_token(32);
         let csrf = crate::crypto::random_token(16);
         let t = self.now();
-        sqlx::query("insert into sessions (id_hash, kind, subject_id, scope, sliding, csrf, expires_at, created_at, last_seen) values (?,?,?,?,?,?,?,?,?)")
+        sqlx::query("insert into sessions (id_hash, kind, subject_id, sliding, csrf, expires_at, created_at, last_seen) values (?,?,?,?,?,?,?,?)")
             .bind(sha256(token.as_bytes()))
             .bind(kind)
             .bind(subject_id)
-            .bind(scope)
             .bind(sliding as i64)
             .bind(&csrf)
             .bind(t + ttl)
@@ -791,10 +784,6 @@ impl Store {
         let t = self.now();
         sqlx::query("delete from sessions where expires_at <= ?")
             .bind(t)
-            .execute(&self.pool)
-            .await?;
-        sqlx::query("delete from device_codes where expires_at <= ?")
-            .bind(t.saturating_sub(86400))
             .execute(&self.pool)
             .await?;
         sqlx::query("delete from idempotency where created_at <= ?")

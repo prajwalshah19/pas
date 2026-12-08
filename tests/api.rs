@@ -169,13 +169,7 @@ async fn agent_reads_writes_and_syncs() {
     let sha1 = r.json()["sha"].as_str().unwrap().to_owned();
 
     let r = t.api("GET", "/fs/people/mom.md", &[], "").await;
-    assert!(
-        r.body
-            .starts_with("---\nid: people/mom.md\nsource: agent:grok\nas_of: ")
-            && r.body.ends_with("# Mom\n- Birthday May 3\n"),
-        "{}",
-        r.body
-    );
+    assert_eq!(r.body, "# Mom\n- Birthday May 3\n");
     assert_eq!(r.header("etag"), format!("\"{sha1}\""));
 
     // stale If-Match → 412 with the current content
@@ -288,11 +282,10 @@ async fn agent_reads_writes_and_syncs() {
             .any(|e| e["name"] == "README.md")
     );
 
-    // whoami
-    assert_eq!(
-        t.api("GET", "/whoami", &[], "").await.json()["who"],
-        "agent:grok"
-    );
+    // whoami includes integer protocol_version
+    let who = t.api("GET", "/whoami", &[], "").await.json();
+    assert_eq!(who["who"], "agent:grok");
+    assert_eq!(who["protocol_version"], pas::prompts::PROTOCOL_VERSION);
 
     // audit captured reads and writes
     let rows =
@@ -1063,8 +1056,7 @@ async fn prompts_credentials_page_and_readme_upgrade() {
     }
     assert!(!r.body.contains("Login URL"));
     assert!(r.body.contains("id=\"password\" type=\"password\""));
-    assert!(r.body.contains("Copy and open Muse"));
-    assert!(!r.body.contains("wa.me"));
+    assert!(r.body.contains("(muse)"));
     assert_eq!(
         t.st.store
             .agent_by_name(&t.org_id, "marley")
@@ -1085,42 +1077,30 @@ async fn prompts_credentials_page_and_readme_upgrade() {
     assert!(list.body.contains(&manage));
     let page = t.req("GET", &manage, &[("cookie", &admin)], "").await;
     assert_eq!(page.status, 200);
-    assert!(page.body.contains("Manage marley") && page.body.contains("Copy and open Muse"));
+    assert!(page.body.contains("Manage marley"));
     for op in ["key", "reset", "revoke"] {
         let action = format!("action=\"/agents/{}/{op}\"", agent.id);
         assert!(page.body.contains(&action) && !list.body.contains(&action));
     }
     assert!(!page.body.contains("id=\"password\""));
-    let r = t
-        .req(
-            "POST",
-            "/agents",
-            &form,
-            format!("csrf={csrf}&provider=other&name=muse"),
-        )
-        .await;
-    assert!(!r.body.contains("Copy and open Muse"));
 
-    // Instinct: each user's Instinct has its own number; once saved, the page texts it.
+    // Agent type is a free-text label: any non-empty label is accepted and displayed.
     let r = t
         .req(
             "POST",
             "/agents",
             &form,
-            format!("csrf={csrf}&provider=instinct&name=scout"),
+            format!("csrf={csrf}&provider=Custom+Bot&name=scout"),
         )
         .await;
-    assert!(
-        r.body.contains("Each Instinct has its own number") && !r.body.contains("sms:"),
-        "{}",
-        r.body
-    );
+    assert_eq!(r.status, 200, "{}", r.body);
     let scout =
         t.st.store
             .agent_by_name(&t.org_id, "scout")
             .await
             .unwrap()
             .unwrap();
+    assert_eq!(scout.provider, "Custom Bot");
     let r = t
         .req(
             "POST",
@@ -1153,55 +1133,7 @@ async fn prompts_credentials_page_and_readme_upgrade() {
         "{}",
         page.body
     );
-    assert!(page.body.contains("Text Instinct"));
-    // Hark and dots are types too; Muse with a saved number opens its WhatsApp chat directly.
-    for kind in ["hark", "dots"] {
-        let r = t
-            .req(
-                "POST",
-                "/agents",
-                &form,
-                format!("csrf={csrf}&provider={kind}&name={kind}-test"),
-            )
-            .await;
-        assert_eq!(r.status, 200, "{}", r.body);
-    }
-    let marley =
-        t.st.store
-            .agent_by_name(&t.org_id, "marley")
-            .await
-            .unwrap()
-            .unwrap();
-    t.req(
-        "POST",
-        &format!("/agents/{}/contact", marley.id),
-        &form,
-        format!("csrf={csrf}&contact=%2B1%20555%20010%200199"),
-    )
-    .await;
-    let page = t
-        .req(
-            "GET",
-            &format!("/agents/{}/manage", marley.id),
-            &[("cookie", &admin)],
-            "",
-        )
-        .await;
-    assert!(
-        page.body
-            .contains("href=\"https://wa.me/15550100199?text=Follow"),
-        "{}",
-        page.body
-    );
-    let r = t
-        .req(
-            "POST",
-            "/agents",
-            &form,
-            format!("csrf={csrf}&provider=bogus&name=nope"),
-        )
-        .await;
-    assert_eq!(r.status, 422);
+    assert!(page.body.contains("Text Custom Bot"));
 
     // Agents page shows each agent's first and last successful sync.
     let list = t.req("GET", "/agents", &[("cookie", &admin)], "").await;
@@ -1251,7 +1183,11 @@ async fn prompts_credentials_page_and_readme_upgrade() {
         r.body
     );
     let readme = t.api("GET", "/fs/README.md", &[], "").await.body;
-    assert!(readme.contains("INDEX.md") && readme.contains("sources/<origin>"));
+    assert!(
+        readme.contains(&format!("PAS Protocol v{}", pas::prompts::PROTOCOL_VERSION))
+            && readme.contains("INDEX.md")
+            && readme.contains("sources/<origin>")
+    );
     let r = t
         .req("POST", "/setup/readme", &form, format!("csrf={csrf}"))
         .await;
@@ -2680,30 +2616,22 @@ async fn canonical_layout_and_frontmatter_autofill() {
         200
     );
 
-    // 3. Agent .md notes outside sources/ get missing frontmatter auto-filled; sources/ stays untouched.
+    // 3. PAS stores agent Markdown byte-for-byte (no frontmatter auto-fill).
     let r = t
         .api("PUT", "/fs/timeline/2026-11.md", &[], "# Nov 2026\n")
         .await;
     assert_eq!(r.status, 201, "{}", r.body);
+    assert!(r.json().get("frontmatter_filled").is_none());
     assert_eq!(
-        r.json()["frontmatter_filled"],
-        serde_json::json!(["id", "source", "as_of", "status"])
-    );
-    let body = t.api("GET", "/fs/timeline/2026-11.md", &[], "").await.body;
-    assert!(
-        body.contains("id: timeline/2026-11.md\n")
-            && body.contains("source: agent:grok\n")
-            && body.contains("status: current\n")
-            && body.ends_with("# Nov 2026\n"),
-        "{body}"
+        t.api("GET", "/fs/timeline/2026-11.md", &[], "").await.body,
+        "# Nov 2026\n"
     );
 
-    // Sources originals stay byte-exact.
+    // Sources originals stay byte-exact too.
     let orig = t
         .api("PUT", "/fs/sources/drive/doc.md", &[], "# Raw original\n")
         .await;
     assert_eq!(orig.status, 201);
-    assert_eq!(orig.json()["frontmatter_filled"], serde_json::json!([]));
     assert_eq!(
         t.api("GET", "/fs/sources/drive/doc.md", &[], "").await.body,
         "# Raw original\n"

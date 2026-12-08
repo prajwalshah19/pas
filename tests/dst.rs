@@ -262,7 +262,7 @@ impl Sim {
 
         let owner_sess = state
             .store
-            .create_session("admin", &org.id, "full", 86400 * 365, true)
+            .create_session("admin", &org.id, 86400 * 365, true)
             .await
             .unwrap();
 

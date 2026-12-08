@@ -94,7 +94,7 @@ pub async fn login(
     st.store.clear_failures(&user_key).await?;
     let s = st
         .store
-        .create_session("agent", &agent.id, "full", AGENT_SESSION_TTL, true)
+        .create_session("agent", &agent.id, AGENT_SESSION_TTL, true)
         .await?;
     st.store
         .audit(
@@ -130,7 +130,7 @@ pub async fn whoami(p: Principal) -> Json<serde_json::Value> {
     Json(json!({
         "org": p.org.slug,
         "who": p.actor(),
-        "scope": "full",
+        "protocol_version": crate::prompts::PROTOCOL_VERSION,
         "setup_complete": p.repo_ref.is_some(),
     }))
 }
