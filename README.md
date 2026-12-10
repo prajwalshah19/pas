@@ -75,6 +75,10 @@ Personal agents accumulate months of routines, preferences, and life context—t
 
 ## Quickstart
 
+<p align="center">
+  <img src="assets/screenshot.png" alt="PAS Home dashboard" width="720">
+</p>
+
 ### 1. Run Locally (No GitHub Required)
 
 ```bash
