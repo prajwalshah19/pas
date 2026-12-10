@@ -136,7 +136,6 @@ pub struct EditView<'a> {
 }
 
 pub fn edit_form(v: EditView) -> Markup {
-    let idem = crate::crypto::random_token(12);
     page(
         &format!("Edit {}", v.path),
         Some(
@@ -150,17 +149,16 @@ pub fn edit_form(v: EditView) -> Markup {
         html! {
             h1 { "Edit " (v.path) }
             @if let Some(n) = v.notice { p class="note" { (n) } }
-            form method="post" action={ "/fs/" (v.path) } {
+            form method="post" action={ "/edit/" (v.path) } {
                 input type="hidden" name="_method" value="PUT";
                 input type="hidden" name="if_match" value=(v.if_match.unwrap_or(""));
                 input type="hidden" name="csrf" value=(v.csrf);
-                input type="hidden" name="idempotency_key" value=(idem);
                 p { label for="content" { "Full file content" } }
                 textarea id="content" name="content" rows="24" { (v.content) }
                 p { button type="submit" { "Save" } }
             }
             @if v.if_match.is_some() {
-                form method="post" action={ "/fs/" (v.path) } {
+                form method="post" action={ "/edit/" (v.path) } {
                     input type="hidden" name="_method" value="DELETE";
                     input type="hidden" name="if_match" value=(v.if_match.unwrap_or(""));
                     input type="hidden" name="csrf" value=(v.csrf);
@@ -287,7 +285,6 @@ pub struct Dashboard<'a> {
     pub agents: &'a [Agent],
     pub recent: &'a [AuditRow],
     pub head: Option<&'a str>,
-    pub timed_out_reviews: i64,
 }
 
 pub fn dashboard(d: Dashboard) -> Markup {
@@ -301,9 +298,6 @@ pub fn dashboard(d: Dashboard) -> Markup {
             @match &d.org.repo_full_name {
                 Some(repo) => p class="ok" { "Repo: " code { (repo) } @if let Some(h) = d.head { " · head " code { (short(h)) } } }
                 None => p class="note" { "Memory isn't connected to a repo yet. " a href="/setup" { "Finish setup" } "." }
-            }
-            @if d.timed_out_reviews > 0 {
-                p class="note" { (d.timed_out_reviews) " review(s) timed out waiting for peer agents (24h+). " a href="/reviews" { "Inspect" } "." }
             }
             h2 { "Agents" }
             @if d.agents.is_empty() { p { "None yet. " a href="/agents" { "Add one" } "." } }
@@ -386,7 +380,7 @@ pub fn setup(v: SetupView) -> Markup {
             }
             @if v.org.repo_full_name.is_some() {
                 h2 { "README" }
-                p { "Replace your repo's README.md with the latest PAS template (v" (crate::prompts::VERSION) "). It's one commit by " code { "pas" } "; git keeps the old version." }
+                p { "Replace your repo's README.md with the latest PAS template (protocol v" (crate::prompts::PROTOCOL_VERSION) "). It's one commit by " code { "pas" } "; git keeps the old version." }
                 form method="post" action="/setup/readme" {
                     input type="hidden" name="csrf" value=(v.csrf);
                     button { "Update README.md to the latest template" }
@@ -427,7 +421,7 @@ pub fn agents_page(
                 @for a in agents {
                     tr {
                         td { (a.name) @if a.revoked_at.is_some() { " (revoked)" } }
-                        td { (crate::types::provider(&a.provider).label) }
+                        td { (a.provider) }
                         td { code { (a.name) "@" (slug) } }
                         @match syncs.get(&a.name) {
                             Some((first, last)) => {
@@ -451,10 +445,7 @@ pub fn agents_page(
             h2 { "Add an agent" }
             form method="post" action="/agents" {
                 input type="hidden" name="csrf" value=(csrf);
-                p { label { "Agent type " select name="provider" required {
-                    option value="" selected disabled { "Choose a type" }
-                    @for p in crate::types::PROVIDERS { option value=(p.id) { (p.label) } }
-                } } }
+                p { label { "Agent type " input name="provider" placeholder="e.g. Claude, Grok, Muse"; } }
                 p { label { "Name " input name="name" placeholder="e.g. marley" required; } }
                 p { button { "Create" } }
             }
@@ -505,54 +496,33 @@ fn corner_copy(id: &str, label: &str) -> Markup {
 
 fn handoff(provider: &str, contact: Option<&str>, line: &str, prompt: &str) -> Markup {
     html! {
-                h2 { "Agent onboarding message" }
-                p { "Send this to your agent—it contains no secrets and will prompt you to save the login in its vault first. If the agent asks you to confirm before connecting, reply yes." }
-                div class="copy-box taper" {
-                    pre id="full-prompt" { (prompt) }
-                    (corner_copy("full-prompt", "Copy onboarding prompt"))
-                }
-                @let p = crate::types::provider(provider);
-                @if p.id == "grok" {
-                    a href=(format!("https://cursor.com/grok-bot/link/v1/prompt?text={}", urlencoding::encode(line))) target="_blank" rel="noopener noreferrer" data-copy="full-prompt" { "Open draft in primary Grok Bot ↗" }
-                } @else if let (Some(number), Some(channel)) = (contact, p.texts) {
-                    @match channel {
-                        crate::types::Channel::Sms => {
-                            a href=(format!("sms:{number}&body={}", urlencoding::encode(line))) data-copy="full-prompt" { "Text " (p.label) " ↗" }
-                            p { "Opens Messages to your " (p.label) " and copies the full prompt. Nothing is sent automatically." }
-                        }
-                        crate::types::Channel::WhatsApp => {
-                            a href=(format!("https://wa.me/{}?text={}", number.trim_start_matches('+'), urlencoding::encode(line))) target="_blank" rel="noopener noreferrer" data-copy="full-prompt" { "Message " (p.label) " on WhatsApp ↗" }
-                            p { "Opens your " (p.label) " chat in WhatsApp and copies the full prompt. Nothing is sent automatically." }
-                        }
-                    }
-                } @else if p.texts.is_some() && p.web.is_none() {
-                    p { "Save your " (p.label) "'s number on its Manage page to text it from here. Each " (p.label) " has its own number." }
-                } @else if let Some(url) = p.web {
-                    a href=(url) target="_blank" rel="noopener noreferrer" data-copy="full-prompt" { "Copy and open " (p.label) " ↗" }
-                    p { "Paste the copied prompt in your " (p.label) " chat. Nothing is sent automatically." }
-                }
-                details {
-                    summary { "Short link (if your agent prefers opening a URL)" }
-                    div class="copy-box" {
-                        pre id="handoff" { (line) }
-                        (corner_copy("handoff", "Copy short link"))
-                    }
-                }
-            p id="copy-status" role="status" {}
-            script { (PreEscaped(COPY_SCRIPT)) }
+        h2 { "Agent onboarding message" }
+        p { "Send this to your agent (" (provider) ")—it contains no secrets and will prompt you to save the login in its vault first. If the agent asks you to confirm before connecting, reply yes." }
+        div class="copy-box taper" {
+            pre id="full-prompt" { (prompt) }
+            (corner_copy("full-prompt", "Copy onboarding prompt"))
+        }
+        @if let Some(number) = contact {
+            a href=(format!("sms:{number}&body={}", urlencoding::encode(line))) data-copy="full-prompt" { "Text " (provider) " ↗" }
+            p { "Opens Messages to " (provider) " and copies the full prompt. Nothing is sent automatically." }
+        }
+        details {
+            summary { "Short link (if your agent prefers opening a URL)" }
+            div class="copy-box" {
+                pre id="handoff" { (line) }
+                (corner_copy("handoff", "Copy short link"))
+            }
+        }
+        p id="copy-status" role="status" {}
+        script { (PreEscaped(COPY_SCRIPT)) }
     }
 }
 
 fn contact_form(agent: &Agent, csrf: &str) -> Markup {
-    let p = crate::types::provider(&agent.provider);
-    let channel = match p.texts {
-        Some(crate::types::Channel::WhatsApp) => "WhatsApp number",
-        _ => "number",
-    };
     html! {
         form method="post" action={ "/agents/" (agent.id) "/contact" } {
             input type="hidden" name="csrf" value=(csrf);
-            p { label { "Your " (p.label) "'s " (channel) " " input name="contact" type="tel" autocomplete="off" placeholder="+1 415 555 0100" value=(agent.contact.as_deref().unwrap_or("")); }
+            p { label { "Contact number (optional) " input name="contact" type="tel" autocomplete="off" placeholder="+1 415 555 0100" value=(agent.contact.as_deref().unwrap_or("")); }
                 " " button { "Save" } }
         }
     }
@@ -594,7 +564,7 @@ pub fn manage_agent(agent: &Agent, csrf: &str, line: &str, prompt: &str) -> Mark
                 p.note { "This agent was revoked on " (fmt_time(revoked)) " UTC." }
             } @else {
                 (handoff(&agent.provider, agent.contact.as_deref(), line, prompt))
-                @if crate::types::provider(&agent.provider).texts.is_some() { (contact_form(agent, csrf)) }
+                (contact_form(agent, csrf))
                 h2 { "Manage" }
                 form method="post" action={ "/agents/" (agent.id) "/key" } { input type="hidden" name="csrf" value=(csrf); button { "New API key" } }
                 form method="post" action={ "/agents/" (agent.id) "/reset" } { input type="hidden" name="csrf" value=(csrf); button { "New password" } }
@@ -654,19 +624,6 @@ pub fn review_queued(
     )
 }
 
-fn quorum_label(rev: &Review) -> String {
-    let base = if rev.required_approvals == 1 {
-        "1 peer".to_owned()
-    } else {
-        format!("{} peers", rev.required_approvals)
-    };
-    if rev.require_cross_provider != 0 {
-        format!("{base} (cross-provider)")
-    } else {
-        base
-    }
-}
-
 fn review_items_markup(items: &[ReviewItemPreview]) -> Markup {
     html! {
         @for item in items {
@@ -710,28 +667,26 @@ fn review_votes_markup(votes: &[ReviewVote]) -> Markup {
     }
 }
 
-pub fn reviews_list(reviews: &[Review], now: i64) -> Markup {
+pub fn reviews_list(reviews: &[Review]) -> Markup {
     page(
         "Reviews",
         Some("/"),
         Some(admin_nav()),
         html! {
             h1 { "Reviews" }
-            p { "High-impact agent writes are reviewed by peer agents automatically. Pending reviews unreviewed after 24h appear as timed out; you can inspect or override any review here." }
+            p { "Protected paths, deletes, and moves proposed by an agent need one approval from another agent or the owner." }
             @if reviews.is_empty() {
                 p { "No reviews yet." }
             } @else {
                 table {
-                    tr { th { "When (UTC)" } th { "Agent" } th { "Change" } th { "Why" } th { "Quorum" } th { "Status" } th { "Decided by" } th {} }
+                    tr { th { "When (UTC)" } th { "Agent" } th { "Change" } th { "Why" } th { "Status" } th { "Decided by" } th {} }
                     @for r in reviews {
-                        @let st = r.external_status(now);
                         tr {
                             td { (fmt_time(r.created_at)) }
                             td { (r.agent_name) }
                             td { (r.summary) }
                             td { (r.reason_list().join(", ")) }
-                            td { (quorum_label(r)) }
-                            td { (if st == "timed_out" { "timed out (24h+)" } else { st }) }
+                            td { (r.external_status()) }
                             td { (r.decided_by.as_deref().unwrap_or("—")) }
                             td { a href={ "/reviews/" (r.id) } title="Inspect review" { "↗" } }
                         }
@@ -748,10 +703,9 @@ pub fn review_detail(
     votes: &[ReviewVote],
     warnings: &[String],
     can_approve: bool,
-    now: i64,
     csrf: &str,
 ) -> Markup {
-    let status = rev.external_status(now);
+    let status = rev.external_status();
     page(
         &format!("Review {}", rev.id),
         Some("/reviews"),
@@ -761,8 +715,7 @@ pub fn review_detail(
             p {
                 "Agent: " strong { (rev.agent_name) } " (" (rev.author_provider) ")"
                 " · queued " (fmt_time(rev.created_at)) " UTC"
-                " · quorum: " (quorum_label(rev))
-                " · status: " strong { (if status == "timed_out" { "timed out (24h+)" } else { status }) }
+                " · status: " strong { (status) }
                 @if let Some(by) = &rev.decided_by { " · by " (by) }
                 @if let Some(sha) = &rev.commit_sha { " · commit " code { (short(sha)) } }
             }
@@ -778,24 +731,23 @@ pub fn review_detail(
             }
             (review_votes_markup(votes))
             (review_items_markup(items))
-            @if status == "pending" || status == "timed_out" {
+            @if status == "pending" {
                 hr;
-                form method="post" action={ "/reviews/" (rev.id) "/approve" } style="display:inline-block;margin-right:.5rem" {
+                form method="post" action={ "/reviews/" (rev.id) "/vote" } {
                     input type="hidden" name="csrf" value=(csrf);
-                    button disabled[!can_approve] { "Approve and commit" }
-                }
-                form method="post" action={ "/reviews/" (rev.id) "/reject" } style="display:inline-block" {
-                    input type="hidden" name="csrf" value=(csrf);
-                    input name="note" placeholder="Optional reason";
-                    " "
-                    button { "Reject" }
+                    p { input name="reason" placeholder="Optional reason"; }
+                    p {
+                        button name="decision" value="approve" disabled[!can_approve] { "Approve and commit" }
+                        " "
+                        button name="decision" value="reject" { "Reject" }
+                    }
                 }
             }
         },
     )
 }
 
-pub fn peer_reviews_list(entries: &[PeerReviewEntry], csrf: &str, now: i64) -> Markup {
+pub fn peer_reviews_list(entries: &[PeerReviewEntry], csrf: &str) -> Markup {
     page(
         "Pending peer reviews",
         Some("/fs/"),
@@ -812,8 +764,6 @@ pub fn peer_reviews_list(entries: &[PeerReviewEntry], csrf: &str, now: i64) -> M
                     p {
                         "From " strong { (rev.agent_name) } " (" (rev.author_provider) ")"
                         " · queued " (fmt_time(rev.created_at)) " UTC"
-                        " · quorum: " (quorum_label(rev))
-                        @if rev.is_timed_out(now) { " · timed out (24h+)" }
                     }
                     p { "Why: " (rev.reason_list().join(", ")) "." }
                     @if let Some(pr) = &rev.proposer_reason { p { "Proposer note: " (pr) } }
@@ -822,7 +772,7 @@ pub fn peer_reviews_list(entries: &[PeerReviewEntry], csrf: &str, now: i64) -> M
                     (review_items_markup(&entry.items))
                     form method="post" action={ "/reviews/" (rev.id) "/vote" } {
                         input type="hidden" name="csrf" value=(csrf);
-                        p { input name="reason" placeholder="Short reason (required for reject)"; }
+                        p { input name="reason" placeholder="Short reason (optional)"; }
                         p {
                             button name="decision" value="approve" { "Approve" }
                             " "
@@ -841,10 +791,9 @@ pub fn peer_review_detail(
     votes: &[ReviewVote],
     warnings: &[String],
     already_voted: bool,
-    now: i64,
     csrf: &str,
 ) -> Markup {
-    let status = rev.external_status(now);
+    let status = rev.external_status();
     page(
         &format!("Peer review {}", rev.id),
         Some("/reviews/pending"),
@@ -853,7 +802,6 @@ pub fn peer_review_detail(
             h1 { "Peer review: " (rev.summary) }
             p {
                 "From " strong { (rev.agent_name) } " (" (rev.author_provider) ")"
-                " · quorum: " (quorum_label(rev))
                 " · status: " strong { (status) }
             }
             p { "Why: " (rev.reason_list().join(", ")) "." }
@@ -863,7 +811,7 @@ pub fn peer_review_detail(
             (review_items_markup(items))
             @if already_voted {
                 p.ok { "You already voted on this review." }
-            } @else if status == "pending" || status == "timed_out" {
+            } @else if status == "pending" {
                 hr;
                 form method="post" action={ "/reviews/" (rev.id) "/vote" } {
                     input type="hidden" name="csrf" value=(csrf);
@@ -886,7 +834,7 @@ pub fn review_status(rev: &Review, status: &str, paths: &[&str], votes: &[Review
         None,
         html! {
             h1 { "Review " code { (rev.id) } }
-            p { "Status: " strong { (status) } " · quorum: " (quorum_label(rev)) }
+            p { "Status: " strong { (status) } }
             p { "Change: " (rev.summary) }
             p { "Why: " (rev.reason_list().join(", ")) "." }
             @if !paths.is_empty() {

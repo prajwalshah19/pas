@@ -12,11 +12,16 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 const TOKEN_TTL: i64 = 50 * 60;
+const MAX_HISTORY_PAGES: usize = 5;
+
+fn lock_clean<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 pub struct GitHub {
     cfg: GitHubConfig,
     http: reqwest::Client,
-    key: Option<jsonwebtoken::EncodingKey>,
+    key: jsonwebtoken::EncodingKey,
     /// (installation_id, repo_id) → (token, minted_at)
     tokens: Mutex<HashMap<(i64, i64), (String, i64)>>,
     /// repo_id → (etag, head sha)
@@ -43,20 +48,8 @@ fn other(e: impl std::fmt::Display) -> RepoError {
 
 impl GitHub {
     pub fn new(cfg: GitHubConfig) -> Result<Self, String> {
-        let key = if cfg.private_key_pem.is_empty() {
-            if !cfg.is_oauth_one_click() {
-                return Err(
-                    "GitHub backend needs either a GitHub App private key or GITHUB_OAUTH_CLIENT_ID/SECRET"
-                        .into(),
-                );
-            }
-            None
-        } else {
-            Some(
-                jsonwebtoken::EncodingKey::from_rsa_pem(cfg.private_key_pem.as_bytes())
-                    .map_err(|e| format!("GitHub App private key: {e}"))?,
-            )
-        };
+        let key = jsonwebtoken::EncodingKey::from_rsa_pem(cfg.private_key_pem.as_bytes())
+            .map_err(|e| format!("GitHub App private key: {e}"))?;
         let http = reqwest::Client::builder()
             .user_agent("pas-relay")
             .timeout(std::time::Duration::from_secs(60))
@@ -77,7 +70,6 @@ impl GitHub {
     }
 
     fn app_jwt(&self) -> RepoResult<String> {
-        let key = self.key.as_ref().ok_or(RepoError::NoAccess)?;
         #[derive(serde::Serialize)]
         struct Claims {
             iat: i64,
@@ -93,7 +85,7 @@ impl GitHub {
         jsonwebtoken::encode(
             &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
             &claims,
-            key,
+            &self.key,
         )
         .map_err(other)
     }
@@ -138,11 +130,8 @@ impl GitHub {
     }
 
     async fn installation_token(&self, r: &RepoRef) -> RepoResult<String> {
-        if let Some(tok) = &r.oauth_token {
-            return Ok(tok.clone());
-        }
         let key = (r.installation_id, r.repo_id);
-        if let Some((tok, at)) = self.tokens.lock().unwrap().get(&key)
+        if let Some((tok, at)) = lock_clean(&self.tokens).get(&key)
             && crate::now() - at < TOKEN_TTL
         {
             return Ok(tok.clone());
@@ -176,10 +165,7 @@ impl GitHub {
             .as_str()
             .ok_or_else(|| other("no token in response"))?
             .to_owned();
-        self.tokens
-            .lock()
-            .unwrap()
-            .insert(key, (tok.clone(), crate::now()));
+        lock_clean(&self.tokens).insert(key, (tok.clone(), crate::now()));
         Ok(tok)
     }
 
@@ -203,17 +189,9 @@ impl GitHub {
                 return Err(RepoError::RateLimited(s));
             }
             let status = resp.status();
-            if status == StatusCode::UNAUTHORIZED {
-                if r.oauth_token.is_some() {
-                    return Err(RepoError::NoAccess);
-                }
-                if attempt == 0 {
-                    self.tokens
-                        .lock()
-                        .unwrap()
-                        .remove(&(r.installation_id, r.repo_id));
-                    continue;
-                }
+            if status == StatusCode::UNAUTHORIZED && attempt == 0 {
+                lock_clean(&self.tokens).remove(&(r.installation_id, r.repo_id));
+                continue;
             }
             if status == StatusCode::NOT_FOUND {
                 return Ok(None);
@@ -296,17 +274,6 @@ impl GitHub {
     // ---- user OAuth (admin sign-in) ----
 
     pub fn authorize_url(&self, redirect_uri: &str, state: &str) -> String {
-        if let Some(cid) = &self.cfg.oauth_client_id
-            && self.cfg.oauth_client_secret.is_some()
-        {
-            return format!(
-                "{}/login/oauth/authorize?client_id={}&redirect_uri={}&state={}&scope=repo",
-                self.cfg.web_url,
-                urlencoding::encode(cid),
-                urlencoding::encode(redirect_uri),
-                urlencoding::encode(state)
-            );
-        }
         format!(
             "{}/login/oauth/authorize?client_id={}&redirect_uri={}&state={}",
             self.cfg.web_url,
@@ -324,18 +291,13 @@ impl GitHub {
     }
 
     pub async fn exchange_code(&self, code: &str, redirect_uri: &str) -> Result<String, String> {
-        let (client_id, client_secret) =
-            match (&self.cfg.oauth_client_id, &self.cfg.oauth_client_secret) {
-                (Some(cid), Some(csec)) => (cid.as_str(), csec.as_str()),
-                _ => (self.cfg.client_id.as_str(), self.cfg.client_secret.as_str()),
-            };
         let resp = self
             .http
             .post(format!("{}/login/oauth/access_token", self.cfg.web_url))
             .header(header::ACCEPT, "application/json")
             .form(&[
-                ("client_id", client_id),
-                ("client_secret", client_secret),
+                ("client_id", self.cfg.client_id.as_str()),
+                ("client_secret", self.cfg.client_secret.as_str()),
                 ("code", code),
                 ("redirect_uri", redirect_uri),
             ])
@@ -347,42 +309,6 @@ impl GitHub {
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| format!("GitHub sign-in failed: {}", v["error"]))
-    }
-
-    /// Find `<login>/pas-memory` or create it as a new private repo using the user's OAuth token.
-    pub async fn ensure_memory_repo(&self, token: &str, login: &str) -> Result<GhRepo, String> {
-        let existing_path = format!("/repos/{login}/pas-memory");
-        let resp = self
-            .base(Method::GET, self.url(&existing_path), token)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if resp.status().is_success() {
-            return resp.json().await.map_err(|e| e.to_string());
-        }
-        if resp.status() != StatusCode::NOT_FOUND {
-            return Err(format!("GET {existing_path}: HTTP {}", resp.status()));
-        }
-        let resp = self
-            .base(Method::POST, self.url("/user/repos"), token)
-            .json(&json!({
-                "name": "pas-memory",
-                "description": "Personal agent memory (PAS)",
-                "private": true,
-                "auto_init": false,
-            }))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let v: Value = resp.json().await.unwrap_or(Value::Null);
-            return Err(format!(
-                "POST /user/repos: HTTP {status}: {}",
-                v["message"].as_str().unwrap_or("")
-            ));
-        }
-        resp.json().await.map_err(|e| e.to_string())
     }
 
     async fn user_get<T: serde::de::DeserializeOwned>(
@@ -446,7 +372,7 @@ impl RepoBackend for GitHub {
         let cached = if fresh {
             None
         } else {
-            self.heads.lock().unwrap().get(&r.repo_id).cloned()
+            lock_clean(&self.heads).get(&r.repo_id).cloned()
         };
         let path = format!("/repos/{}/git/ref/heads/main", r.full_name);
         for attempt in 0..2 {
@@ -465,14 +391,8 @@ impl RepoBackend for GitHub {
                     return Ok(cached.expect("304 only with an etag").1);
                 }
                 StatusCode::UNAUTHORIZED => {
-                    if r.oauth_token.is_some() {
-                        return Err(RepoError::NoAccess);
-                    }
                     if attempt == 0 {
-                        self.tokens
-                            .lock()
-                            .unwrap()
-                            .remove(&(r.installation_id, r.repo_id));
+                        lock_clean(&self.tokens).remove(&(r.installation_id, r.repo_id));
                         continue;
                     }
                     return Err(other("head: unauthorized"));
@@ -490,10 +410,7 @@ impl RepoBackend for GitHub {
                         .ok_or_else(|| other("ref without sha"))?
                         .to_owned();
                     if let Some(etag) = etag {
-                        self.heads
-                            .lock()
-                            .unwrap()
-                            .insert(r.repo_id, (etag, sha.clone()));
+                        lock_clean(&self.heads).insert(r.repo_id, (etag, sha.clone()));
                     }
                     self.last_ok.store(crate::now(), Ordering::Relaxed);
                     return Ok(sha);
@@ -591,103 +508,22 @@ impl RepoBackend for GitHub {
         else {
             return Ok(Compare::NotAncestor);
         };
-        match v["status"].as_str() {
-            Some("ahead") | Some("identical") => {}
-            _ => return Ok(Compare::NotAncestor),
+        if !matches!(v["status"].as_str(), Some("ahead") | Some("identical")) {
+            return Ok(Compare::NotAncestor);
         }
-        let commits = v["commits"]
-            .as_array()
-            .map(|a| a.as_slice())
-            .unwrap_or_default()
-            .iter()
-            .map(|c| CommitInfo {
-                sha: c["sha"].as_str().unwrap_or("").to_owned(),
-                author: c["commit"]["author"]["name"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_owned(),
-                message: c["commit"]["message"].as_str().unwrap_or("").to_owned(),
-            })
-            .collect();
+        let commits = parse_compare_commits(&v);
         let raw_files = v["files"]
             .as_array()
             .map(|a| a.as_slice())
             .unwrap_or_default();
         if raw_files.len() >= 300 {
-            // GitHub caps compare at 300 files: diff the two trees instead (no patches).
             let (a, b) = (self.list_all(r, base).await?, self.list_all(r, head).await?);
-            let old: HashMap<&str, &str> = a
-                .iter()
-                .map(|e| (e.path.as_str(), e.sha.as_str()))
-                .collect();
-            let new: HashMap<&str, &str> = b
-                .iter()
-                .map(|e| (e.path.as_str(), e.sha.as_str()))
-                .collect();
-            let mut files = Vec::new();
-            for (p, s) in &new {
-                match old.get(p) {
-                    None => files.push(ChangedFile {
-                        status: ChangeStatus::Added,
-                        path: p.to_string(),
-                        from: None,
-                        sha: Some(s.to_string()),
-                        patch: None,
-                        binary: !crate::types::is_text_path(p),
-                    }),
-                    Some(o) if o != s => files.push(ChangedFile {
-                        status: ChangeStatus::Modified,
-                        path: p.to_string(),
-                        from: None,
-                        sha: Some(s.to_string()),
-                        patch: None,
-                        binary: !crate::types::is_text_path(p),
-                    }),
-                    _ => {}
-                }
-            }
-            for p in old.keys() {
-                if !new.contains_key(p) {
-                    files.push(ChangedFile {
-                        status: ChangeStatus::Deleted,
-                        path: p.to_string(),
-                        from: None,
-                        sha: None,
-                        patch: None,
-                        binary: !crate::types::is_text_path(p),
-                    });
-                }
-            }
-            files.sort_by(|a, b| a.path.cmp(&b.path));
-            return Ok(Compare::Ahead { files, commits });
+            return Ok(Compare::Ahead {
+                files: diff_tree_entries(&a, &b),
+                commits,
+            });
         }
-        let files = raw_files
-            .iter()
-            .map(|f| {
-                let status = match f["status"].as_str() {
-                    Some("added") | Some("copied") => ChangeStatus::Added,
-                    Some("removed") => ChangeStatus::Deleted,
-                    Some("renamed") => ChangeStatus::Renamed,
-                    _ => ChangeStatus::Modified,
-                };
-                let path = f["filename"].as_str().unwrap_or("").to_owned();
-                let patch = f["patch"].as_str().map(str::to_owned);
-                // GitHub sends no patch for binaries (and for very large text diffs).
-                let binary = patch.is_none() && !crate::types::is_text_path(&path);
-                ChangedFile {
-                    status,
-                    path,
-                    from: f["previous_filename"].as_str().map(str::to_owned),
-                    sha: if status == ChangeStatus::Deleted {
-                        None
-                    } else {
-                        f["sha"].as_str().map(str::to_owned)
-                    },
-                    patch,
-                    binary,
-                }
-            })
-            .collect();
+        let files = raw_files.iter().map(parse_compare_file).collect();
         Ok(Compare::Ahead { files, commits })
     }
 
@@ -701,9 +537,11 @@ impl RepoBackend for GitHub {
             return Ok((Vec::new(), true));
         }
         let mut out = Vec::new();
-        let mut page = 1usize;
         let per_page = limit.min(100);
-        while out.len() < limit {
+        for page in 1..=MAX_HISTORY_PAGES {
+            if out.len() >= limit {
+                break;
+            }
             let path = format!(
                 "/repos/{}/commits?sha={head}&per_page={per_page}&page={page}",
                 r.full_name
@@ -721,34 +559,11 @@ impl RepoBackend for GitHub {
                 if out.len() >= limit {
                     break;
                 }
-                let parents = c["parents"]
-                    .as_array()
-                    .map(|a| a.as_slice())
-                    .unwrap_or_default();
-                let parent = parents
-                    .first()
-                    .and_then(|p| p["sha"].as_str())
-                    .map(str::to_owned);
-                let date_str = c["commit"]["author"]["date"]
-                    .as_str()
-                    .or_else(|| c["commit"]["committer"]["date"].as_str())
-                    .unwrap_or("");
-                out.push(CommitDetail {
-                    sha: c["sha"].as_str().unwrap_or("").to_owned(),
-                    parent,
-                    is_merge: parents.len() > 1,
-                    author: c["commit"]["author"]["name"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_owned(),
-                    message: c["commit"]["message"].as_str().unwrap_or("").to_owned(),
-                    timestamp: parse_iso8601_unix(date_str).unwrap_or(0),
-                });
+                out.push(parse_commit_detail(c));
             }
             if items.len() < per_page {
                 return Ok((out, false));
             }
-            page += 1;
         }
         let truncated = out.last().and_then(|c| c.parent.as_ref()).is_some();
         Ok((out, truncated))
@@ -770,94 +585,12 @@ impl RepoBackend for GitHub {
         let base_tree = head_commit["tree"]["sha"]
             .as_str()
             .ok_or_else(|| other("commit without tree"))?;
-
-        let mut entries: Vec<Value> = Vec::with_capacity(changes.len());
-        for c in changes {
-            entries.push(match &c.content {
-                None => {
-                    json!({ "path": c.path, "mode": "100644", "type": "blob", "sha": Value::Null })
-                }
-                // Text goes inline in the tree; anything else is uploaded as a base64 blob,
-                // byte for byte.
-                Some(bytes) => match as_text(bytes) {
-                    Some(text) => {
-                        json!({ "path": c.path, "mode": "100644", "type": "blob", "content": text })
-                    }
-                    None => {
-                        let sha = self.create_blob(r, bytes).await?;
-                        json!({ "path": c.path, "mode": "100644", "type": "blob", "sha": sha })
-                    }
-                },
-            });
-        }
-        let tree = match self
-            .call(
-                r,
-                Method::POST,
-                &format!("/repos/{repo}/git/trees"),
-                Some(json!({ "base_tree": base_tree, "tree": entries })),
-            )
-            .await?
-        {
-            Some((s, v)) if s.is_success() => v["sha"]
-                .as_str()
-                .ok_or_else(|| other("tree without sha"))?
-                .to_owned(),
-            Some((s, v)) => return Err(other(format!("create tree: HTTP {s}: {}", v["message"]))),
-            None => return Err(RepoError::NoAccess),
-        };
-
-        let commit = match self
-            .call(
-                r,
-                Method::POST,
-                &format!("/repos/{repo}/git/commits"),
-                Some(json!({
-                    "message": message,
-                    "tree": tree,
-                    "parents": [expected_head],
-                    "author": { "name": author.name, "email": author.email },
-                })),
-            )
-            .await?
-        {
-            Some((s, v)) if s.is_success() => v["sha"]
-                .as_str()
-                .ok_or_else(|| other("commit without sha"))?
-                .to_owned(),
-            Some((s, v)) => {
-                return Err(other(format!("create commit: HTTP {s}: {}", v["message"])));
-            }
-            None => return Err(RepoError::NoAccess),
-        };
-
-        match self
-            .call(
-                r,
-                Method::PATCH,
-                &format!("/repos/{repo}/git/refs/heads/main"),
-                Some(json!({ "sha": commit, "force": false })),
-            )
-            .await?
-        {
-            Some((s, _)) if s.is_success() => {
-                self.heads.lock().unwrap().remove(&r.repo_id);
-                Ok(CommitOutcome::Committed(commit))
-            }
-            // GitHub answers 422 "Update is not a fast forward" when main moved.
-            Some((StatusCode::UNPROCESSABLE_ENTITY, v)) | Some((StatusCode::CONFLICT, v))
-                if v["message"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_ascii_lowercase()
-                    .contains("fast forward") =>
-            {
-                self.heads.lock().unwrap().remove(&r.repo_id);
-                Ok(CommitOutcome::NotFastForward)
-            }
-            Some((s, v)) => Err(other(format!("update ref: HTTP {s}: {}", v["message"]))),
-            None => Err(RepoError::NoAccess),
-        }
+        let entries = self.build_tree_entries(r, changes).await?;
+        let tree = self.create_tree(r, base_tree, entries).await?;
+        let commit = self
+            .create_commit(r, expected_head, &tree, author, message)
+            .await?;
+        self.update_main_ref(r, &commit).await
     }
 
     async fn stage_blob(&self, r: &RepoRef, bytes: &[u8]) -> RepoResult<String> {
@@ -934,16 +667,231 @@ impl RepoBackend for GitHub {
                 None => return Err(RepoError::NoAccess),
             }
         }
-        self.heads.lock().unwrap().remove(&r.repo_id);
+        lock_clean(&self.heads).remove(&r.repo_id);
         Ok(true)
     }
 
     fn invalidate(&self, repo_id: i64) {
-        self.heads.lock().unwrap().remove(&repo_id);
+        lock_clean(&self.heads).remove(&repo_id);
     }
 
     fn last_ok(&self) -> i64 {
         self.last_ok.load(Ordering::Relaxed)
+    }
+}
+
+impl GitHub {
+    async fn build_tree_entries(&self, r: &RepoRef, changes: &[Change]) -> RepoResult<Vec<Value>> {
+        let mut entries = Vec::with_capacity(changes.len());
+        for c in changes {
+            entries.push(match &c.content {
+                None => {
+                    json!({ "path": c.path, "mode": "100644", "type": "blob", "sha": Value::Null })
+                }
+                Some(bytes) => match as_text(bytes) {
+                    Some(text) => {
+                        json!({ "path": c.path, "mode": "100644", "type": "blob", "content": text })
+                    }
+                    None => {
+                        let sha = self.create_blob(r, bytes).await?;
+                        json!({ "path": c.path, "mode": "100644", "type": "blob", "sha": sha })
+                    }
+                },
+            });
+        }
+        Ok(entries)
+    }
+
+    async fn create_tree(
+        &self,
+        r: &RepoRef,
+        base_tree: &str,
+        entries: Vec<Value>,
+    ) -> RepoResult<String> {
+        match self
+            .call(
+                r,
+                Method::POST,
+                &format!("/repos/{}/git/trees", r.full_name),
+                Some(json!({ "base_tree": base_tree, "tree": entries })),
+            )
+            .await?
+        {
+            Some((s, v)) if s.is_success() => v["sha"]
+                .as_str()
+                .ok_or_else(|| other("tree without sha"))
+                .map(str::to_owned),
+            Some((s, v)) => Err(other(format!("create tree: HTTP {s}: {}", v["message"]))),
+            None => Err(RepoError::NoAccess),
+        }
+    }
+
+    async fn create_commit(
+        &self,
+        r: &RepoRef,
+        expected_head: &str,
+        tree: &str,
+        author: &Author,
+        message: &str,
+    ) -> RepoResult<String> {
+        match self
+            .call(
+                r,
+                Method::POST,
+                &format!("/repos/{}/git/commits", r.full_name),
+                Some(json!({
+                    "message": message,
+                    "tree": tree,
+                    "parents": [expected_head],
+                    "author": { "name": author.name, "email": author.email },
+                })),
+            )
+            .await?
+        {
+            Some((s, v)) if s.is_success() => v["sha"]
+                .as_str()
+                .ok_or_else(|| other("commit without sha"))
+                .map(str::to_owned),
+            Some((s, v)) => Err(other(format!("create commit: HTTP {s}: {}", v["message"]))),
+            None => Err(RepoError::NoAccess),
+        }
+    }
+
+    async fn update_main_ref(&self, r: &RepoRef, commit: &str) -> RepoResult<CommitOutcome> {
+        match self
+            .call(
+                r,
+                Method::PATCH,
+                &format!("/repos/{}/git/refs/heads/main", r.full_name),
+                Some(json!({ "sha": commit, "force": false })),
+            )
+            .await?
+        {
+            Some((s, _)) if s.is_success() => {
+                lock_clean(&self.heads).remove(&r.repo_id);
+                Ok(CommitOutcome::Committed(commit.to_owned()))
+            }
+            Some((StatusCode::UNPROCESSABLE_ENTITY, v)) | Some((StatusCode::CONFLICT, v))
+                if v["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("fast forward") =>
+            {
+                lock_clean(&self.heads).remove(&r.repo_id);
+                Ok(CommitOutcome::NotFastForward)
+            }
+            Some((s, v)) => Err(other(format!("update ref: HTTP {s}: {}", v["message"]))),
+            None => Err(RepoError::NoAccess),
+        }
+    }
+}
+
+fn parse_compare_commits(v: &Value) -> Vec<CommitInfo> {
+    v["commits"]
+        .as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .map(|c| CommitInfo {
+            sha: c["sha"].as_str().unwrap_or("").to_owned(),
+            author: c["commit"]["author"]["name"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned(),
+            message: c["commit"]["message"].as_str().unwrap_or("").to_owned(),
+        })
+        .collect()
+}
+
+fn parse_compare_file(f: &Value) -> ChangedFile {
+    let status = match f["status"].as_str() {
+        Some("added") | Some("copied") => ChangeStatus::Added,
+        Some("removed") => ChangeStatus::Deleted,
+        Some("renamed") => ChangeStatus::Renamed,
+        _ => ChangeStatus::Modified,
+    };
+    let path = f["filename"].as_str().unwrap_or("").to_owned();
+    let patch = f["patch"].as_str().map(str::to_owned);
+    let binary = patch.is_none() && !crate::types::is_text_path(&path);
+    ChangedFile {
+        status,
+        path,
+        from: f["previous_filename"].as_str().map(str::to_owned),
+        sha: if status == ChangeStatus::Deleted {
+            None
+        } else {
+            f["sha"].as_str().map(str::to_owned)
+        },
+        patch,
+        binary,
+    }
+}
+
+fn diff_tree_entries(a: &[Entry], b: &[Entry]) -> Vec<ChangedFile> {
+    let old: HashMap<&str, &str> = a
+        .iter()
+        .map(|e| (e.path.as_str(), e.sha.as_str()))
+        .collect();
+    let new: HashMap<&str, &str> = b
+        .iter()
+        .map(|e| (e.path.as_str(), e.sha.as_str()))
+        .collect();
+    let mut files = Vec::new();
+    for (p, s) in &new {
+        let status = match old.get(p) {
+            None => ChangeStatus::Added,
+            Some(o) if o != s => ChangeStatus::Modified,
+            _ => continue,
+        };
+        files.push(ChangedFile {
+            status,
+            path: (*p).to_owned(),
+            from: None,
+            sha: Some((*s).to_owned()),
+            patch: None,
+            binary: !crate::types::is_text_path(p),
+        });
+    }
+    for p in old.keys() {
+        if !new.contains_key(p) {
+            files.push(ChangedFile {
+                status: ChangeStatus::Deleted,
+                path: (*p).to_owned(),
+                from: None,
+                sha: None,
+                patch: None,
+                binary: !crate::types::is_text_path(p),
+            });
+        }
+    }
+    files.sort_by(|x, y| x.path.cmp(&y.path));
+    files
+}
+
+fn parse_commit_detail(c: &Value) -> CommitDetail {
+    let parents = c["parents"]
+        .as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or_default();
+    let parent = parents
+        .first()
+        .and_then(|p| p["sha"].as_str())
+        .map(str::to_owned);
+    let date_str = c["commit"]["author"]["date"]
+        .as_str()
+        .or_else(|| c["commit"]["committer"]["date"].as_str())
+        .unwrap_or("");
+    CommitDetail {
+        sha: c["sha"].as_str().unwrap_or("").to_owned(),
+        parent,
+        is_merge: parents.len() > 1,
+        author: c["commit"]["author"]["name"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned(),
+        message: c["commit"]["message"].as_str().unwrap_or("").to_owned(),
+        timestamp: parse_iso8601_unix(date_str).unwrap_or(0),
     }
 }
 
@@ -995,11 +943,17 @@ impl GitHubSlot {
     }
 
     pub fn get(&self) -> Option<Arc<GitHub>> {
-        self.0.read().unwrap().clone()
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn set(&self, gh: GitHub) {
-        *self.0.write().unwrap() = Some(Arc::new(gh));
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(gh));
     }
 
     fn need(&self) -> RepoResult<Arc<GitHub>> {

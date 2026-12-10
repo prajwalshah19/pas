@@ -44,6 +44,10 @@ pub fn render(content: &str, owner: &str, slug: &str, pas_url: &str) -> String {
         .replace("{{OWNER_NAME}}", owner)
         .replace("{{ORG_SLUG}}", slug)
         .replace("{{PAS_URL}}", pas_url)
+        .replace(
+            "{{PROTOCOL_VERSION}}",
+            &crate::prompts::PROTOCOL_VERSION.to_string(),
+        )
 }
 
 pub fn rendered(owner: &str, slug: &str, pas_url: &str) -> Vec<(String, String)> {

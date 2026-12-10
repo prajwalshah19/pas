@@ -2,8 +2,9 @@
 //! semantics as GitHub's `PATCH refs` with `force: false`. For development and tests.
 
 use super::*;
+use crate::runtime::{Clock, SystemClock};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Clone)]
 struct Commit {
@@ -20,9 +21,15 @@ struct MemRepo {
     blobs: HashMap<String, Vec<u8>>,
 }
 
-#[derive(Default)]
 pub struct MemoryBackend {
     repos: Mutex<HashMap<i64, MemRepo>>,
+    clock: Arc<dyn Clock>,
+}
+
+impl Default for MemoryBackend {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn commit_sha(parent: &str, tree: &BTreeMap<String, Vec<u8>>, message: &str) -> String {
@@ -39,7 +46,20 @@ fn commit_sha(parent: &str, tree: &BTreeMap<String, Vec<u8>>, message: &str) -> 
 
 impl MemoryBackend {
     pub fn new() -> Self {
-        Self::default()
+        Self::new_with_clock(Arc::new(SystemClock))
+    }
+
+    pub fn new_with_clock(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            repos: Mutex::new(HashMap::new()),
+            clock,
+        }
+    }
+
+    fn lock_repos(&self) -> MutexGuard<'_, HashMap<i64, MemRepo>> {
+        self.repos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Create a repo with an initial commit of `files`.
@@ -49,7 +69,7 @@ impl MemoryBackend {
             .map(|(p, c)| (p.to_string(), c.as_bytes().to_vec()))
             .collect();
         let sha = commit_sha("", &tree, "initial");
-        self.repos.lock().unwrap().insert(
+        self.lock_repos().insert(
             repo_id,
             MemRepo {
                 commits: vec![Commit {
@@ -57,7 +77,7 @@ impl MemoryBackend {
                     tree,
                     author: "pas".into(),
                     message: "initial".into(),
-                    timestamp: crate::now(),
+                    timestamp: self.clock.now(),
                 }],
                 blobs: HashMap::new(),
             },
@@ -65,9 +85,7 @@ impl MemoryBackend {
     }
 
     pub fn commit_count(&self, repo_id: i64) -> usize {
-        self.repos
-            .lock()
-            .unwrap()
+        self.lock_repos()
             .get(&repo_id)
             .map(|r| r.commits.len())
             .unwrap_or(0)
@@ -75,14 +93,21 @@ impl MemoryBackend {
 
     /// Test helper: remove a staged blob to simulate GC / expiration.
     pub fn drop_staged_blob(&self, repo_id: i64, blob_sha: &str) {
-        if let Some(r) = self.repos.lock().unwrap().get_mut(&repo_id) {
+        if let Some(r) = self.lock_repos().get_mut(&repo_id) {
             r.blobs.remove(blob_sha);
+        }
+    }
+
+    /// Test helper: drop all staged blobs in `repo_id`.
+    pub fn drop_all_staged_blobs(&self, repo_id: i64) {
+        if let Some(r) = self.lock_repos().get_mut(&repo_id) {
+            r.blobs.clear();
         }
     }
 
     /// Test helper: adjust a commit's recorded timestamp.
     pub fn set_commit_timestamp(&self, repo_id: i64, sha: &str, ts: i64) {
-        if let Some(r) = self.repos.lock().unwrap().get_mut(&repo_id)
+        if let Some(r) = self.lock_repos().get_mut(&repo_id)
             && let Some(c) = r.commits.iter_mut().find(|c| c.sha == sha)
         {
             c.timestamp = ts;
@@ -94,7 +119,7 @@ impl MemoryBackend {
         r: &RepoRef,
         f: impl FnOnce(&mut MemRepo) -> RepoResult<T>,
     ) -> RepoResult<T> {
-        let mut repos = self.repos.lock().unwrap();
+        let mut repos = self.lock_repos();
         let repo = repos.get_mut(&r.repo_id).ok_or(RepoError::NoAccess)?;
         f(repo)
     }
@@ -141,7 +166,11 @@ fn changed(
 #[async_trait]
 impl RepoBackend for MemoryBackend {
     async fn head(&self, r: &RepoRef, _fresh: bool) -> RepoResult<String> {
-        self.with_repo(r, |c| Ok(c.last().expect("seeded").sha.clone()))
+        self.with_repo(r, |c| {
+            c.last()
+                .map(|x| x.sha.clone())
+                .ok_or_else(|| RepoError::Other("empty repo".into()))
+        })
     }
 
     async fn read_file(&self, r: &RepoRef, sha: &str, path: &str) -> RepoResult<Option<FileBlob>> {
@@ -295,8 +324,11 @@ impl RepoBackend for MemoryBackend {
         author: &Author,
         message: &str,
     ) -> RepoResult<CommitOutcome> {
+        let now = self.clock.now();
         self.with_repo(r, |c| {
-            let head = c.last().expect("seeded");
+            let head = c
+                .last()
+                .ok_or_else(|| RepoError::Other("empty repo".into()))?;
             if head.sha != expected_head {
                 return Ok(CommitOutcome::NotFastForward);
             }
@@ -317,7 +349,7 @@ impl RepoBackend for MemoryBackend {
                 tree,
                 author: author.name.clone(),
                 message: message.to_owned(),
-                timestamp: crate::now(),
+                timestamp: now,
             });
             Ok(CommitOutcome::Committed(sha))
         })
@@ -336,7 +368,7 @@ impl RepoBackend for MemoryBackend {
     }
 
     fn last_ok(&self) -> i64 {
-        crate::now()
+        self.clock.now()
     }
 }
 

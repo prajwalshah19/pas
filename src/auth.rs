@@ -51,7 +51,7 @@ impl Principal {
         }
     }
 
-    /// Key for rate limits and idempotency.
+    /// Key for rate limits.
     pub fn subject_id(&self) -> &str {
         match &self.who {
             Who::Owner => &self.org.id,
@@ -125,7 +125,7 @@ async fn api_key_principal(st: &Shared, rest: &str) -> Result<Principal, ApiErro
     if key.revoked_at.is_some() {
         return Err(ApiError::Forbidden("this API key was revoked".into()));
     }
-    if key.expires_at <= crate::now() {
+    if key.expires_at <= st.now() {
         return Err(ApiError::Unauthorized);
     }
     agent_principal(st, &key.agent_id, None).await
@@ -150,7 +150,7 @@ async fn session_principal(
                 .org(&s.subject_id)
                 .await?
                 .ok_or(ApiError::Unauthorized)?;
-            let repo_ref = org.repo_with_key(&st.cfg.secret_key);
+            let repo_ref = org.repo();
             Ok(Principal {
                 org,
                 repo_ref,
@@ -182,7 +182,7 @@ async fn agent_principal(
         .org(&agent.org_id)
         .await?
         .ok_or(ApiError::Unauthorized)?;
-    let repo_ref = org.repo_with_key(&st.cfg.secret_key);
+    let repo_ref = org.repo();
     Ok(Principal {
         org,
         repo_ref,

@@ -1,6 +1,8 @@
 //! GitHub backend against a mock GitHub API (wiremock). The key in tests/fixtures is a
 //! throwaway generated for these tests only.
 
+#![allow(clippy::unwrap_used, clippy::too_many_lines)]
+
 use pas::config::GitHubConfig;
 use pas::repo::github::GitHub;
 use pas::repo::{Author, Change, CommitOutcome, RepoBackend, RepoRef};
@@ -16,8 +18,6 @@ fn gh(server: &MockServer) -> GitHub {
         client_id: "cid".into(),
         client_secret: "csecret".into(),
         webhook_secret: "whsec".into(),
-        oauth_client_id: None,
-        oauth_client_secret: None,
         api_url: server.uri(),
         web_url: server.uri(),
     })
@@ -29,7 +29,6 @@ fn repo() -> RepoRef {
         installation_id: 7,
         repo_id: 99,
         full_name: "o/memory".into(),
-        oauth_token: None,
     }
 }
 

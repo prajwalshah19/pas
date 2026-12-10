@@ -1,16 +1,19 @@
-//! The filesystem API: `ls`, `cat`, write, `rm`, `mv` over HTTP, plus the browser edit form.
+//! The filesystem API: `GET /fs/*`, `PUT /fs/*`, `POST /batch` (writes, deletes, moves),
+//! and the browser edit form (`GET/POST /edit/*`).
 //!
-//! Any file type is accepted. Bytes are stored and returned untouched: PAS never opens,
-//! parses, renders, or executes them. Binaries are only ever served as downloads
-//! (`application/octet-stream`, `Content-Disposition: attachment`, `nosniff`); text is
-//! always served as plain text, never as HTML.
+//! All mutations funnel through one unified batch pipeline with conditional preconditions
+//! (`If-Match` for edits, `If-None-Match: *` for creates), secret masking, canonical layout
+//! enforcement, review queueing for protected paths/deletes/moves, and CAS commits on `main`.
 
 use crate::auth::{Principal, Who};
 use crate::error::{ApiError, ApiResult};
+use crate::policy::ProposedChange;
 use crate::repo::{
-    Change, CommitOutcome, Entry, EntryKind, FileBlob, RepoRef, as_text, git_blob_sha,
+    Author, Change, CommitOutcome, Entry, EntryKind, FileBlob, RepoRef, as_text, git_blob_sha,
 };
-use crate::state::{Shared, cache_put};
+use crate::review::StageItem;
+use crate::state::Shared;
+use crate::store::ReviewOp;
 use crate::types::{
     MAX_BINARY_BYTES, MAX_REPO_BYTES, MAX_TEXT_BYTES, MemPath, PathKind, is_hidden,
 };
@@ -23,14 +26,33 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+
+const MAX_CAS_ATTEMPTS: u32 = 5;
+pub const BATCH_MAX_ITEMS: usize = 100;
+pub const BATCH_MAX_BINARIES: usize = 25;
+pub const BATCH_MAX_BYTES: usize = 30 * 1024 * 1024;
 
 #[derive(Deserialize, Default)]
 pub struct FsQuery {
     pub format: Option<String>,
-    pub mv: Option<String>,
     /// `?raw=1`: the file's exact bytes (always a download for binaries).
     pub raw: Option<String>,
+}
+
+/// Checked repo byte-budget check (safe against subtraction underflow and addition overflow).
+pub fn fits_repo_budget(current_total: u64, replaced: u64, added: u64) -> bool {
+    current_total
+        .saturating_sub(replaced)
+        .checked_add(added)
+        .is_some_and(|next| next <= MAX_REPO_BYTES)
+}
+
+fn repo_too_large_err() -> ApiError {
+    ApiError::TooLarge(format!(
+        "the memory is limited to {} MB in total",
+        MAX_REPO_BYTES / (1024 * 1024)
+    ))
 }
 
 /// The raw path after `/fs/` or `/edit/`, percent-decoded.
@@ -41,6 +63,11 @@ fn raw_path(uri: &Uri, prefix: &str) -> ApiResult<(String, bool)> {
         .into_owned();
     let is_dir = decoded.is_empty() || decoded.ends_with('/');
     Ok((decoded, is_dir))
+}
+
+fn file_path(uri: &Uri, prefix: &str) -> ApiResult<MemPath> {
+    let (raw, _) = raw_path(uri, prefix)?;
+    MemPath::parse(&raw, PathKind::File)
 }
 
 fn visible(entries: Vec<Entry>) -> Vec<Entry> {
@@ -87,121 +114,134 @@ pub async fn get(
     let fmt = negotiate(&headers, q.format.as_deref());
     let head = st.backend.head(&repo, false).await?;
 
-    // A path without an extension (e.g. /fs/people) is a directory.
-    let file_path = if is_dir {
+    let path = if is_dir {
         None
     } else {
         MemPath::parse(&raw, PathKind::File).ok()
     };
-    match file_path {
-        Some(path) => {
-            let Some(blob) = st.backend.read_file(&repo, &head, path.as_str()).await? else {
-                st.store
-                    .audit(
-                        &p.org.id,
-                        &p.actor(),
-                        "read",
-                        Some(path.as_str()),
-                        404,
-                        Some(&head),
-                    )
-                    .await;
-                return Err(ApiError::NotFound);
-            };
-            st.store
-                .audit(
-                    &p.org.id,
-                    &p.actor(),
-                    "read",
-                    Some(path.as_str()),
-                    200,
-                    Some(&head),
-                )
-                .await;
-            let sha = blob.sha.clone();
-            let wants_raw = q.raw.as_deref().is_some_and(|v| v != "0");
-            let mut resp = match (blob.text().map(str::to_owned), fmt) {
-                // Binary: metadata as JSON, a link page in a browser, otherwise the bytes as a download.
-                (None, Fmt::Json) if !wants_raw => Json(json!({
-                    "path": path.as_str(),
-                    "sha": sha,
-                    "size": blob.bytes.len(),
-                    "binary": true,
-                    "download": format!("/fs/{path}?raw=1"),
-                    "text_copy": format!("/fs/{path}.md"),
-                    "cursor": head,
-                }))
-                .into_response(),
-                (None, Fmt::Html) if !wants_raw => Html(
-                    views::binary_view(path.as_str(), blob.bytes.len(), &sha, &head).into_string(),
-                )
-                .into_response(),
-                (None, _) => download(&path, blob),
-                (Some(t), _) if wants_raw => text(t, text_content_type(&path)),
-                (Some(t), Fmt::Json) => {
-                    Json(json!({ "path": path.as_str(), "sha": sha, "content": t, "cursor": head }))
-                        .into_response()
-                }
-                (Some(t), Fmt::Html) => {
-                    Html(views::file_view(path.as_str(), &t, &sha, &head).into_string())
-                        .into_response()
-                }
-                (Some(t), Fmt::Text) => text(t, text_content_type(&path)),
-            };
-            if let Ok(v) = format!("\"{sha}\"").parse() {
-                resp.headers_mut().insert(header::ETAG, v);
-            }
-            let resp = with_pending_reviews_header(&st, &p, resp).await;
-            Ok(with_cursor(resp, &head))
+    let resp = match path {
+        Some(path) => serve_file(&st, &p, &repo, &head, &path, fmt, q.raw.as_deref()).await?,
+        None => serve_dir(&st, &p, &repo, &head, &raw, fmt).await?,
+    };
+    let resp = with_pending_reviews_header(&st, &p, resp).await;
+    Ok(with_cursor(resp, &head))
+}
+
+async fn serve_file(
+    st: &Shared,
+    p: &Principal,
+    repo: &RepoRef,
+    head: &str,
+    path: &MemPath,
+    fmt: Fmt,
+    raw_q: Option<&str>,
+) -> ApiResult<Response> {
+    let Some(blob) = st.backend.read_file(repo, head, path.as_str()).await? else {
+        st.store
+            .audit(
+                &p.org.id,
+                &p.actor(),
+                "read",
+                Some(path.as_str()),
+                404,
+                Some(head),
+            )
+            .await;
+        return Err(ApiError::NotFound);
+    };
+    st.store
+        .audit(
+            &p.org.id,
+            &p.actor(),
+            "read",
+            Some(path.as_str()),
+            200,
+            Some(head),
+        )
+        .await;
+    let sha = blob.sha.clone();
+    let wants_raw = raw_q.is_some_and(|v| v != "0");
+    let mut resp = match (blob.text().map(str::to_owned), fmt) {
+        (None, Fmt::Json) if !wants_raw => Json(json!({
+            "path": path.as_str(), "sha": sha, "size": blob.bytes.len(), "binary": true,
+            "download": format!("/fs/{path}?raw=1"), "text_copy": format!("/fs/{path}.md"),
+            "cursor": head,
+        }))
+        .into_response(),
+        (None, Fmt::Html) if !wants_raw => {
+            Html(views::binary_view(path.as_str(), blob.bytes.len(), &sha, head).into_string())
+                .into_response()
         }
-        None => {
-            let dir = MemPath::parse(&raw, PathKind::Dir)?;
-            let Some(entries) = st.backend.list_dir(&repo, &head, dir.as_str()).await? else {
-                return Err(ApiError::NotFound);
-            };
-            let entries = visible(entries);
-            st.store
-                .audit(
-                    &p.org.id,
-                    &p.actor(),
-                    "list",
-                    Some(dir.as_str()),
-                    200,
-                    Some(&head),
-                )
-                .await;
-            let resp = match fmt {
-                Fmt::Json => Json(json!({
-                    "path": dir.as_str(),
-                    "entries": entries.iter().map(|e| json!({
-                        "name": e.name,
-                        "type": if e.kind == EntryKind::Dir { "dir" } else { "file" },
-                        "size": e.size,
-                        "sha": e.sha,
-                    })).collect::<Vec<_>>(),
-                    "cursor": head,
-                }))
-                .into_response(),
-                Fmt::Html => Html(views::listing(dir.as_str(), &entries, &head).into_string())
-                    .into_response(),
-                Fmt::Text => {
-                    let mut out = String::new();
-                    for e in &entries {
-                        match e.kind {
-                            EntryKind::Dir => out.push_str(&format!("{}/\n", e.name)),
-                            EntryKind::File => {
-                                out.push_str(&format!("{}\t{}\t{}\n", e.name, e.size, e.sha))
-                            }
-                        }
-                    }
-                    out.push_str(&format!("cursor: {head}\n"));
-                    text(out, "text/plain; charset=utf-8")
-                }
-            };
-            let resp = with_pending_reviews_header(&st, &p, resp).await;
-            Ok(with_cursor(resp, &head))
+        (None, _) => download(path, blob),
+        (Some(t), _) if wants_raw => text(t, text_content_type(path)),
+        (Some(t), Fmt::Json) => {
+            Json(json!({ "path": path.as_str(), "sha": sha, "content": t, "cursor": head }))
+                .into_response()
         }
+        (Some(t), Fmt::Html) => {
+            Html(views::file_view(path.as_str(), &t, &sha, head).into_string()).into_response()
+        }
+        (Some(t), Fmt::Text) => text(t, text_content_type(path)),
+    };
+    if let Ok(v) = format!("\"{sha}\"").parse() {
+        resp.headers_mut().insert(header::ETAG, v);
     }
+    Ok(resp)
+}
+
+async fn serve_dir(
+    st: &Shared,
+    p: &Principal,
+    repo: &RepoRef,
+    head: &str,
+    raw: &str,
+    fmt: Fmt,
+) -> ApiResult<Response> {
+    let dir = MemPath::parse(raw, PathKind::Dir)?;
+    let Some(entries) = st.backend.list_dir(repo, head, dir.as_str()).await? else {
+        return Err(ApiError::NotFound);
+    };
+    let entries = visible(entries);
+    st.store
+        .audit(
+            &p.org.id,
+            &p.actor(),
+            "list",
+            Some(dir.as_str()),
+            200,
+            Some(head),
+        )
+        .await;
+    let resp = match fmt {
+        Fmt::Json => Json(json!({
+            "path": dir.as_str(),
+            "entries": entries.iter().map(|e| json!({
+                "name": e.name,
+                "type": if e.kind == EntryKind::Dir { "dir" } else { "file" },
+                "size": e.size,
+                "sha": e.sha,
+            })).collect::<Vec<_>>(),
+            "cursor": head,
+        }))
+        .into_response(),
+        Fmt::Html => {
+            Html(views::listing(dir.as_str(), &entries, head).into_string()).into_response()
+        }
+        Fmt::Text => {
+            let mut out = String::new();
+            for e in &entries {
+                match e.kind {
+                    EntryKind::Dir => out.push_str(&format!("{}/\n", e.name)),
+                    EntryKind::File => {
+                        out.push_str(&format!("{}\t{}\t{}\n", e.name, e.size, e.sha))
+                    }
+                }
+            }
+            out.push_str(&format!("cursor: {head}\n"));
+            text(out, "text/plain; charset=utf-8")
+        }
+    };
+    Ok(resp)
 }
 
 async fn with_pending_reviews_header(st: &Shared, p: &Principal, mut resp: Response) -> Response {
@@ -215,6 +255,43 @@ async fn with_pending_reviews_header(st: &Shared, p: &Principal, mut resp: Respo
     resp
 }
 
+// ---- conditional preconditions & content prep ----
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Precondition {
+    Match(String),
+    NoneMatch,
+}
+
+fn parse_precondition(
+    label: &str,
+    if_match_val: Option<String>,
+    if_none_match_val: Option<String>,
+) -> ApiResult<Precondition> {
+    let im = if_match_val
+        .map(|s| s.trim().trim_matches('"').to_owned())
+        .filter(|s| !s.is_empty());
+    let inm = if_none_match_val
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    match (im, inm) {
+        (Some(_), Some(_)) => Err(ApiError::BadRequest(format!(
+            "{label}: send either if_match or if_none_match, not both"
+        ))),
+        (None, None) => Err(ApiError::PreconditionRequired(format!(
+            "{label}: send If-Match with the current ETag to edit, or If-None-Match: * to create"
+        ))),
+        (Some(sha), None) if sha == "*" => Err(ApiError::BadRequest(format!(
+            "{label}: If-Match must be the file's ETag, not *"
+        ))),
+        (Some(sha), None) => Ok(Precondition::Match(sha)),
+        (None, Some(v)) if v == "*" => Ok(Precondition::NoneMatch),
+        (None, Some(_)) => Err(ApiError::BadRequest(format!(
+            "{label}: If-None-Match only supports *"
+        ))),
+    }
+}
+
 fn sanitize_reason(raw: Option<String>) -> Option<String> {
     raw.map(|s| {
         crate::secrets::mask(&s)
@@ -224,60 +301,21 @@ fn sanitize_reason(raw: Option<String>) -> Option<String> {
             .collect::<String>()
             .trim()
             .chars()
-            .take(240)
+            .take(300)
             .collect::<String>()
     })
     .filter(|s| !s.is_empty())
 }
 
-// ---- writes ----
-
-#[derive(Debug, Clone)]
-pub enum WriteOp {
-    Put(Vec<u8>),
-    Delete,
-    Move(MemPath),
-}
-
-impl WriteOp {
-    fn verb(&self) -> &'static str {
-        match self {
-            WriteOp::Put(_) => "put",
-            WriteOp::Delete => "delete",
-            WriteOp::Move(_) => "mv",
-        }
-    }
-}
-
-async fn repo_size(st: &Shared, repo: &RepoRef, head: &str) -> ApiResult<u64> {
-    let key = format!("{}:{head}", repo.repo_id);
-    if let Some(s) = st.size_cache.lock().unwrap().get(&key) {
-        return Ok(*s);
-    }
-    let total = st
-        .backend
-        .list_all(repo, head)
-        .await?
-        .iter()
-        .map(|e| e.size)
-        .sum();
-    cache_put(&st.size_cache, key, total);
-    Ok(total)
-}
-
-/// Size limits, then masking for text: known provider credentials are replaced with their
-/// prefix plus `***` (see `secrets`). Nothing is refused for its content. Binaries are
-/// never inspected or changed.
-pub fn prepare_content(bytes: Vec<u8>) -> ApiResult<(Vec<u8>, Vec<crate::secrets::Masked>)> {
+/// Checks per-file size limits and masks known provider credentials in UTF-8 text.
+fn prepare_content(bytes: Vec<u8>) -> ApiResult<(Vec<u8>, Vec<crate::secrets::Masked>)> {
     match as_text(&bytes) {
-        Some(t) => {
-            if bytes.len() > MAX_TEXT_BYTES {
-                return Err(ApiError::TooLarge(format!(
-                    "text files are limited to {} MB; split it into several files",
-                    MAX_TEXT_BYTES / (1024 * 1024)
-                )));
-            }
-            let (masked_text, masked) = crate::secrets::mask(t);
+        Some(_) if bytes.len() > MAX_TEXT_BYTES => Err(ApiError::TooLarge(format!(
+            "text files are limited to {} MB (split bigger ones)",
+            MAX_TEXT_BYTES / (1024 * 1024)
+        ))),
+        Some(text) => {
+            let (masked_text, masked) = crate::secrets::mask(text);
             if masked.is_empty() {
                 Ok((bytes, masked))
             } else {
@@ -292,440 +330,850 @@ pub fn prepare_content(bytes: Vec<u8>) -> ApiResult<(Vec<u8>, Vec<crate::secrets
     }
 }
 
-fn today_utc() -> String {
-    crate::views::fmt_time(crate::now())
-        .get(..10)
-        .unwrap_or("1970-01-01")
-        .to_owned()
+fn agent_trailer(p: &Principal) -> String {
+    match &p.who {
+        Who::Owner => format!("PAS-Owner: {}", p.org.id),
+        Who::Agent { id, .. } => format!("PAS-Agent: {id}"),
+    }
 }
 
-/// One write: checks permissions, canonical layout, limits, frontmatter, idempotency, and `If-Match`,
-/// then commits with compare-and-swap on `main` (or stages for peer review when high-impact).
-pub async fn write(
+async fn check_rate_limit(st: &Shared, p: &Principal) -> ApiResult<()> {
+    if st.store.writes_this_hour(p.subject_id()).await? >= st.cfg.writes_per_hour {
+        let retry_after = (3600 - (st.now() % 3600)).max(1) as u64;
+        return Err(ApiError::RateLimited { retry_after });
+    }
+    Ok(())
+}
+
+async fn record_direct_commit(
     st: &Shared,
     p: &Principal,
-    path: &MemPath,
-    op: WriteOp,
-    expected: Option<String>,
-    idem_key: Option<String>,
-    proposer_reason: Option<String>,
-) -> ApiResult<(StatusCode, Value)> {
-    let proposer_reason = sanitize_reason(proposer_reason);
-    let repo = p.repo()?;
-    let path_check = match &op {
-        WriteOp::Put(_) => crate::policy::check_agent_write_paths(&p.who, &[path.as_str()]),
-        WriteOp::Delete => crate::policy::check_agent_paths(&p.who, &[path.as_str()]),
-        WriteOp::Move(to) => crate::policy::check_agent_paths(&p.who, &[path.as_str()])
-            .and_then(|_| crate::policy::check_agent_write_paths(&p.who, &[to.as_str()])),
+    repo: &RepoRef,
+    sha: &str,
+    action: &str,
+    audit_path: &str,
+    status: StatusCode,
+) -> ApiResult<()> {
+    let (agent_id, source) = match &p.who {
+        Who::Owner => (None, "owner"),
+        Who::Agent { id, .. } => (Some(id.as_str()), "direct"),
     };
-    if let Err(e) = path_check {
-        let status = e.status().as_u16();
+    st.store
+        .record_commit(
+            &p.org.id,
+            repo.repo_id,
+            sha,
+            agent_id,
+            &p.actor(),
+            source,
+            None,
+        )
+        .await;
+    st.store.count_write(p.subject_id()).await?;
+    st.store
+        .audit(
+            &p.org.id,
+            &p.actor(),
+            action,
+            Some(audit_path),
+            status.as_u16(),
+            Some(sha),
+        )
+        .await;
+    Ok(())
+}
+
+// ---- unified batch pipeline ----
+
+#[derive(Deserialize)]
+pub struct BatchWrite {
+    pub path: String,
+    pub content: Option<String>,
+    pub content_base64: Option<String>,
+    pub if_match: Option<String>,
+    pub if_none_match: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct BatchDelete {
+    pub path: String,
+    pub if_match: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct BatchMove {
+    pub from: String,
+    pub to: String,
+    pub if_match: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct BatchRequest {
+    #[serde(default)]
+    pub writes: Vec<BatchWrite>,
+    #[serde(default)]
+    pub deletes: Vec<BatchDelete>,
+    #[serde(default)]
+    pub moves: Vec<BatchMove>,
+    pub message: Option<String>,
+}
+
+struct PreparedWrite {
+    path: MemPath,
+    bytes: Vec<u8>,
+    precondition: Precondition,
+    masked: Vec<crate::secrets::Masked>,
+}
+
+struct PreparedMove {
+    from: MemPath,
+    to: MemPath,
+    if_match: Option<String>,
+}
+
+struct PreparedBatch {
+    writes: Vec<PreparedWrite>,
+    deletes: Vec<(MemPath, Option<String>)>,
+    moves: Vec<PreparedMove>,
+    action: &'static str,
+    audit_path: String,
+    summary: String,
+    commit_message: String,
+    proposer_reason: Option<String>,
+    written_json: Vec<Value>,
+}
+
+#[derive(Clone, Copy)]
+enum ResponseShape {
+    Batch,
+    SinglePut,
+    SingleDelete,
+}
+
+fn decode_batch_bytes(path: &MemPath, w: &BatchWrite) -> ApiResult<Vec<u8>> {
+    use base64::Engine;
+    match (&w.content, &w.content_base64) {
+        (Some(t), None) => Ok(t.as_bytes().to_vec()),
+        (None, Some(b)) => base64::engine::general_purpose::STANDARD
+            .decode(b.trim())
+            .map_err(|_| {
+                ApiError::Unprocessable(format!("{path}: content_base64 isn't valid base64"))
+            }),
+        _ => Err(ApiError::Unprocessable(format!(
+            "{path}: give exactly one of content or content_base64"
+        ))),
+    }
+}
+
+fn check_batch_paths_and_dupes(
+    p: &Principal,
+    writes: &[PreparedWrite],
+    deletes: &[(MemPath, Option<String>)],
+    moves: &[PreparedMove],
+) -> ApiResult<()> {
+    let mut seen = HashSet::new();
+    let mut insert = |path: &MemPath| {
+        if !seen.insert(path.as_str().to_owned()) {
+            return Err(ApiError::Unprocessable(format!(
+                "{path}: listed more than once in the batch"
+            )));
+        }
+        Ok(())
+    };
+    for w in writes {
+        insert(&w.path)?;
+    }
+    for (d, _) in deletes {
+        insert(d)?;
+    }
+    for m in moves {
+        if m.from == m.to {
+            return Err(ApiError::Unprocessable(
+                "source and target are the same".into(),
+            ));
+        }
+        insert(&m.from)?;
+        insert(&m.to)?;
+    }
+    let write_targets: Vec<&str> = writes
+        .iter()
+        .map(|w| w.path.as_str())
+        .chain(moves.iter().map(|m| m.to.as_str()))
+        .collect();
+    let touch_targets: Vec<&str> = deletes
+        .iter()
+        .map(|(d, _)| d.as_str())
+        .chain(moves.iter().map(|m| m.from.as_str()))
+        .collect();
+    crate::policy::check_agent_write_paths(&p.who, &write_targets)?;
+    crate::policy::check_agent_paths(&p.who, &touch_targets)?;
+    Ok(())
+}
+
+fn build_prepared_batch(
+    p: &Principal,
+    writes: Vec<PreparedWrite>,
+    deletes: Vec<(MemPath, Option<String>)>,
+    moves: Vec<PreparedMove>,
+    action: &'static str,
+    message: Option<String>,
+) -> PreparedBatch {
+    let n = writes.len() + deletes.len() + moves.len();
+    let summary = match action {
+        "put" => format!("put {}", writes[0].path),
+        "delete" => format!("delete {}", deletes[0].0),
+        _ => format!(
+            "batch of {} write(s), {} delete(s), {} move(s)",
+            writes.len(),
+            deletes.len(),
+            moves.len()
+        ),
+    };
+    let audit_path = match action {
+        "put" => writes[0].path.to_string(),
+        "delete" => deletes[0].0.to_string(),
+        _ => format!("{n} files"),
+    };
+    let what: String = message
+        .as_deref()
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(120)
+        .collect();
+    let commit_message = if what.is_empty() {
+        format!("{}: {summary}\n\n{}", p.display_name(), agent_trailer(p))
+    } else {
+        format!(
+            "{}: {summary}: {what}\n\n{}",
+            p.display_name(),
+            agent_trailer(p)
+        )
+    };
+    let written_json = writes
+        .iter()
+        .map(|w| {
+            json!({
+                "path": w.path.as_str(),
+                "sha": git_blob_sha(&w.bytes),
+                "binary": as_text(&w.bytes).is_none(),
+                "masked": w.masked,
+            })
+        })
+        .collect();
+    PreparedBatch {
+        writes,
+        deletes,
+        moves,
+        action,
+        audit_path,
+        summary,
+        commit_message,
+        proposer_reason: sanitize_reason(message),
+        written_json,
+    }
+}
+
+fn prepare_batch_writes(raw: Vec<BatchWrite>) -> ApiResult<Vec<PreparedWrite>> {
+    let mut writes = Vec::with_capacity(raw.len());
+    let mut total = 0usize;
+    let mut binaries = 0usize;
+    for w in raw {
+        let path = MemPath::parse(&w.path, PathKind::File)?;
+        let precondition =
+            parse_precondition(path.as_str(), w.if_match.clone(), w.if_none_match.clone())?;
+        let raw_bytes = decode_batch_bytes(&path, &w)?;
+        let (bytes, masked) = prepare_content(raw_bytes).map_err(|e| match e {
+            ApiError::TooLarge(m) => ApiError::TooLarge(format!("{path}: {m}")),
+            other => other,
+        })?;
+        if as_text(&bytes).is_none() {
+            binaries += 1;
+        }
+        total = total.saturating_add(bytes.len());
+        writes.push(PreparedWrite {
+            path,
+            bytes,
+            precondition,
+            masked,
+        });
+    }
+    if binaries > BATCH_MAX_BINARIES {
+        return Err(ApiError::Unprocessable(format!(
+            "at most {BATCH_MAX_BINARIES} binary files per batch"
+        )));
+    }
+    if total > BATCH_MAX_BYTES {
+        return Err(ApiError::TooLarge(format!(
+            "a batch is limited to {} MB",
+            BATCH_MAX_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(writes)
+}
+
+async fn prepare_batch(
+    st: &Shared,
+    p: &Principal,
+    req: BatchRequest,
+    header_reason: Option<String>,
+) -> ApiResult<PreparedBatch> {
+    let n = req.writes.len() + req.deletes.len() + req.moves.len();
+    if n == 0 {
+        return Err(ApiError::Unprocessable("nothing to write".into()));
+    }
+    if n > BATCH_MAX_ITEMS {
+        return Err(ApiError::Unprocessable(format!(
+            "at most {BATCH_MAX_ITEMS} files per batch"
+        )));
+    }
+    let writes = prepare_batch_writes(req.writes)?;
+    let deletes: Vec<(MemPath, Option<String>)> = req
+        .deletes
+        .into_iter()
+        .map(|d| {
+            Ok((
+                MemPath::parse(&d.path, PathKind::File)?,
+                d.if_match.map(|m| m.trim_matches('"').to_owned()),
+            ))
+        })
+        .collect::<ApiResult<_>>()?;
+    let moves: Vec<PreparedMove> = req
+        .moves
+        .into_iter()
+        .map(|m| {
+            Ok(PreparedMove {
+                from: MemPath::parse(&m.from, PathKind::File)?,
+                to: MemPath::parse(&m.to, PathKind::File)?,
+                if_match: m.if_match.map(|s| s.trim_matches('"').to_owned()),
+            })
+        })
+        .collect::<ApiResult<_>>()?;
+    if let Err(e) = check_batch_paths_and_dupes(p, &writes, &deletes, &moves) {
         st.store
             .audit(
                 &p.org.id,
                 &p.actor(),
-                op.verb(),
-                Some(path.as_str()),
-                status,
+                "batch",
+                None,
+                e.status().as_u16(),
                 None,
             )
             .await;
         return Err(e);
     }
-    let (op, masked, frontmatter_filled) = match op {
-        WriteOp::Put(content) => match prepare_content(content) {
-            Ok((content, masked)) => {
-                let (content, fm_filled) = if matches!(p.who, Who::Agent { .. }) {
-                    crate::policy::ensure_frontmatter(
-                        path.as_str(),
-                        &p.actor(),
-                        &today_utc(),
-                        content,
-                    )
-                } else {
-                    (content, Vec::new())
-                };
-                (WriteOp::Put(content), masked, fm_filled)
-            }
-            Err(e) => {
-                let status = e.status().as_u16();
-                st.store
-                    .audit(
-                        &p.org.id,
-                        &p.actor(),
-                        "put",
-                        Some(path.as_str()),
-                        status,
-                        None,
-                    )
-                    .await;
-                return Err(e);
-            }
-        },
-        other => (other, Vec::new(), Vec::new()),
-    };
-    if let WriteOp::Move(to) = &op
-        && to == path
-    {
-        return Err(ApiError::Unprocessable(
-            "source and target are the same".into(),
-        ));
-    }
+    Ok(build_prepared_batch(
+        p,
+        writes,
+        deletes,
+        moves,
+        "batch",
+        req.message.or(header_reason),
+    ))
+}
 
-    let request_sig = match &op {
-        WriteOp::Put(content) => format!("put {path} {}", git_blob_sha(content)),
-        WriteOp::Move(to) => format!("mv {path} {to}"),
-        WriteOp::Delete => format!("delete {path}"),
-    };
-    if let Some(key) = &idem_key {
-        if key.len() > 100 {
-            return Err(ApiError::Unprocessable(
-                "Idempotency-Key is limited to 100 characters".into(),
-            ));
-        }
-        if let Some((req, status, body)) = st.store.idempotent(p.subject_id(), key).await? {
-            if req != request_sig {
-                return Err(ApiError::Unprocessable(
-                    "Idempotency-Key was already used for a different request".into(),
-                ));
-            }
-            let status = StatusCode::from_u16(status as u16).unwrap_or(StatusCode::OK);
-            return Ok((status, serde_json::from_str(&body).unwrap_or(Value::Null)));
-        }
-    }
+struct ResolvedBatch {
+    changes: Vec<Change>,
+    eff_write_indices: Vec<usize>,
+    move_blobs: Vec<Vec<u8>>,
+}
 
-    let used = st.store.writes_this_hour(p.subject_id()).await?;
-    if used >= st.cfg.writes_per_hour {
-        return Err(ApiError::RateLimited {
-            retry_after: (3600 - crate::now() % 3600) as u64,
+enum BatchTreeCheck {
+    Conflicts(Vec<Value>),
+    NoOp,
+    Ready(ResolvedBatch),
+}
+
+fn check_write_precondition(w: &PreparedWrite, cur_sha: Option<&str>) -> Option<Value> {
+    match &w.precondition {
+        Precondition::NoneMatch if cur_sha.is_some() => Some(json!({
+            "path": w.path.as_str(), "expected": Value::Null, "current": cur_sha
+        })),
+        Precondition::Match(want) if cur_sha != Some(want.as_str()) => Some(json!({
+            "path": w.path.as_str(), "expected": want, "current": cur_sha
+        })),
+        _ => None,
+    }
+}
+
+async fn resolve_batch_moves(
+    st: &Shared,
+    repo: &RepoRef,
+    head: &str,
+    moves: &[PreparedMove],
+    tree: &HashMap<String, (String, u64)>,
+    conflicts: &mut Vec<Value>,
+    changes: &mut Vec<Change>,
+) -> ApiResult<Vec<Vec<u8>>> {
+    let mut move_blobs = Vec::with_capacity(moves.len());
+    for m in moves {
+        let cur = tree.get(m.from.as_str());
+        let cur_sha = cur.map(|(s, _)| s.as_str());
+        if let Some(want) = &m.if_match {
+            if cur_sha != Some(want.as_str()) {
+                conflicts
+                    .push(json!({ "path": m.from.as_str(), "expected": want, "current": cur_sha }));
+                continue;
+            }
+        } else if cur.is_none() {
+            return Err(ApiError::NotFound);
+        }
+        if tree.contains_key(m.to.as_str()) {
+            return Err(ApiError::Conflict(format!("{} already exists", m.to)));
+        }
+        let Some(blob) = st.backend.read_file(repo, head, m.from.as_str()).await? else {
+            return Err(ApiError::NotFound);
+        };
+        changes.push(Change {
+            path: m.to.to_string(),
+            content: Some(blob.bytes.clone()),
+        });
+        changes.push(Change {
+            path: m.from.to_string(),
+            content: None,
+        });
+        move_blobs.push(blob.bytes);
+    }
+    Ok(move_blobs)
+}
+
+async fn resolve_batch_against_tree(
+    st: &Shared,
+    repo: &RepoRef,
+    head: &str,
+    prep: &PreparedBatch,
+    tree: &HashMap<String, (String, u64)>,
+) -> ApiResult<BatchTreeCheck> {
+    let mut conflicts = Vec::new();
+    let mut changes = Vec::new();
+    let mut eff_write_indices = Vec::new();
+    let mut replaced: u64 = 0;
+    let mut added: u64 = 0;
+
+    for (i, w) in prep.writes.iter().enumerate() {
+        let cur = tree.get(w.path.as_str());
+        let cur_sha = cur.map(|(s, _)| s.as_str());
+        if let Some(c) = check_write_precondition(w, cur_sha) {
+            conflicts.push(c);
+            continue;
+        }
+        if cur_sha == Some(git_blob_sha(&w.bytes).as_str()) {
+            continue;
+        }
+        replaced = replaced.saturating_add(cur.map_or(0, |(_, sz)| *sz));
+        added = added.saturating_add(w.bytes.len() as u64);
+        eff_write_indices.push(i);
+        changes.push(Change {
+            path: w.path.to_string(),
+            content: Some(w.bytes.clone()),
         });
     }
+    for (path, want) in &prep.deletes {
+        let cur = tree.get(path.as_str());
+        let cur_sha = cur.map(|(s, _)| s.as_str());
+        if let Some(want) = want {
+            if cur_sha != Some(want.as_str()) {
+                conflicts
+                    .push(json!({ "path": path.as_str(), "expected": want, "current": cur_sha }));
+                continue;
+            }
+        } else if cur.is_none() {
+            return Err(ApiError::NotFound);
+        }
+        if let Some((_, sz)) = cur {
+            replaced = replaced.saturating_add(*sz);
+            changes.push(Change {
+                path: path.to_string(),
+                content: None,
+            });
+        }
+    }
+    let move_blobs = resolve_batch_moves(
+        st,
+        repo,
+        head,
+        &prep.moves,
+        tree,
+        &mut conflicts,
+        &mut changes,
+    )
+    .await?;
 
-    let author = p.author(&st.cfg.host());
-    let agent_trailer = match &p.who {
-        Who::Owner => format!("PAS-Owner: {}", p.org.id),
-        Who::Agent { id, .. } => format!("PAS-Agent: {id}"),
-    };
+    if !conflicts.is_empty() {
+        return Ok(BatchTreeCheck::Conflicts(conflicts));
+    }
+    if changes.is_empty() {
+        return Ok(BatchTreeCheck::NoOp);
+    }
+    let tree_total: u64 = tree.values().map(|(_, s)| *s).sum();
+    if !fits_repo_budget(tree_total, replaced, added) {
+        return Err(repo_too_large_err());
+    }
+    Ok(BatchTreeCheck::Ready(ResolvedBatch {
+        changes,
+        eff_write_indices,
+        move_blobs,
+    }))
+}
 
-    for attempt in 0..5u32 {
-        let head = st.backend.head(&repo, true).await?;
-        let current = st.backend.read_file(&repo, &head, path.as_str()).await?;
-        if let Some(want) = &expected
-            && current.as_ref().map(|c| &c.sha) != Some(want)
-        {
+fn build_stage_items(
+    prep: &PreparedBatch,
+    tree: &HashMap<String, (String, u64)>,
+    resolved: &ResolvedBatch,
+) -> Vec<StageItem> {
+    let mut items: Vec<StageItem> = resolved
+        .eff_write_indices
+        .iter()
+        .map(|&i| {
+            let w = &prep.writes[i];
+            let base_sha = tree.get(w.path.as_str()).map(|(s, _)| s.clone());
+            StageItem {
+                path: w.path.to_string(),
+                from_path: None,
+                op: if base_sha.is_some() {
+                    ReviewOp::Modify
+                } else {
+                    ReviewOp::Create
+                },
+                base_sha,
+                content: Some(w.bytes.clone()),
+                masked: w.masked.clone(),
+            }
+        })
+        .collect();
+    items.extend(prep.deletes.iter().map(|(path, _)| StageItem {
+        path: path.to_string(),
+        from_path: None,
+        op: ReviewOp::Delete,
+        base_sha: tree.get(path.as_str()).map(|(s, _)| s.clone()),
+        content: None,
+        masked: Vec::new(),
+    }));
+    for (m, bytes) in prep.moves.iter().zip(&resolved.move_blobs) {
+        items.push(StageItem {
+            path: m.to.to_string(),
+            from_path: Some(m.from.to_string()),
+            op: ReviewOp::MoveTo,
+            base_sha: None,
+            content: Some(bytes.clone()),
+            masked: Vec::new(),
+        });
+        items.push(StageItem {
+            path: m.from.to_string(),
+            from_path: None,
+            op: ReviewOp::MoveFrom,
+            base_sha: tree.get(m.from.as_str()).map(|(s, _)| s.clone()),
+            content: None,
+            masked: Vec::new(),
+        });
+    }
+    items
+}
+
+fn build_review_extra(
+    prep: &PreparedBatch,
+    shape: ResponseShape,
+) -> serde_json::Map<String, Value> {
+    let mut extra = serde_json::Map::new();
+    match shape {
+        ResponseShape::SinglePut => {
+            let w = &prep.writes[0];
+            extra.insert("path".into(), json!(w.path.as_str()));
+            extra.insert("sha".into(), json!(git_blob_sha(&w.bytes)));
+            extra.insert("binary".into(), json!(as_text(&w.bytes).is_none()));
+            extra.insert("masked".into(), json!(w.masked));
+        }
+        ResponseShape::SingleDelete => {
+            extra.insert("path".into(), json!(prep.deletes[0].0.as_str()));
+        }
+        ResponseShape::Batch => {
+            extra.insert("written".into(), json!(prep.written_json));
+            extra.insert(
+                "deleted".into(),
+                json!(
+                    prep.deletes
+                        .iter()
+                        .map(|(d, _)| d.as_str())
+                        .collect::<Vec<_>>()
+                ),
+            );
+            extra.insert(
+                "moved".into(),
+                json!(
+                    prep.moves
+                        .iter()
+                        .map(|m| json!({ "from": m.from.as_str(), "to": m.to.as_str() }))
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+    }
+    extra
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn maybe_enqueue_review(
+    st: &Shared,
+    p: &Principal,
+    repo: &RepoRef,
+    head: &str,
+    prep: &PreparedBatch,
+    tree: &HashMap<String, (String, u64)>,
+    resolved: &ResolvedBatch,
+    shape: ResponseShape,
+) -> ApiResult<Option<(StatusCode, Value)>> {
+    let mut proposed: Vec<ProposedChange<'_>> = resolved
+        .eff_write_indices
+        .iter()
+        .map(|&i| ProposedChange {
+            path: prep.writes[i].path.as_str(),
+            is_delete: false,
+            is_move: false,
+        })
+        .collect();
+    proposed.extend(prep.deletes.iter().map(|(path, _)| ProposedChange {
+        path: path.as_str(),
+        is_delete: true,
+        is_move: false,
+    }));
+    for m in &prep.moves {
+        proposed.push(ProposedChange {
+            path: m.to.as_str(),
+            is_delete: false,
+            is_move: true,
+        });
+        proposed.push(ProposedChange {
+            path: m.from.as_str(),
+            is_delete: true,
+            is_move: true,
+        });
+    }
+    let reasons = crate::policy::review_reasons(&p.who, &proposed);
+    if reasons.is_empty() {
+        return Ok(None);
+    }
+    let stage_items = build_stage_items(prep, tree, resolved);
+    let extra = build_review_extra(prep, shape);
+    let res = crate::review::enqueue(
+        st,
+        p,
+        repo,
+        head,
+        prep.action,
+        &prep.summary,
+        &reasons,
+        prep.proposer_reason.as_deref(),
+        &prep.commit_message,
+        &stage_items,
+        extra,
+    )
+    .await?;
+    Ok(Some(res))
+}
+
+fn commit_response_body(
+    prep: &PreparedBatch,
+    shape: ResponseShape,
+    sha: &str,
+) -> (StatusCode, Value) {
+    match shape {
+        ResponseShape::SinglePut => {
+            let w = &prep.writes[0];
+            let status = if w.precondition == Precondition::NoneMatch {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            (
+                status,
+                json!({
+                    "path": w.path.as_str(),
+                    "sha": git_blob_sha(&w.bytes),
+                    "binary": as_text(&w.bytes).is_none(),
+                    "masked": w.masked,
+                    "cursor": sha,
+                }),
+            )
+        }
+        ResponseShape::SingleDelete => (
+            StatusCode::OK,
+            json!({ "path": prep.deletes[0].0.as_str(), "deleted": true, "cursor": sha }),
+        ),
+        ResponseShape::Batch => (
+            StatusCode::OK,
+            json!({
+                "cursor": sha,
+                "written": prep.written_json,
+                "deleted": prep.deletes.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>(),
+                "moved": prep.moves.iter().map(|m| json!({ "from": m.from.as_str(), "to": m.to.as_str() })).collect::<Vec<_>>(),
+            }),
+        ),
+    }
+}
+
+fn noop_response_body(
+    prep: &PreparedBatch,
+    shape: ResponseShape,
+    head: &str,
+) -> (StatusCode, Value) {
+    match shape {
+        ResponseShape::SinglePut => {
+            let w = &prep.writes[0];
+            (
+                StatusCode::OK,
+                json!({
+                    "path": w.path.as_str(),
+                    "sha": git_blob_sha(&w.bytes),
+                    "cursor": head,
+                    "unchanged": true,
+                    "masked": w.masked,
+                }),
+            )
+        }
+        _ => (
+            StatusCode::OK,
+            json!({
+                "cursor": head,
+                "unchanged": true,
+                "written": prep.written_json,
+                "deleted": [],
+                "moved": [],
+            }),
+        ),
+    }
+}
+
+enum ExecuteOutcome {
+    Done(StatusCode, Value),
+    BatchConflict { head: String, conflicts: Vec<Value> },
+}
+
+async fn try_execute_attempt(
+    st: &Shared,
+    p: &Principal,
+    repo: &RepoRef,
+    prep: &PreparedBatch,
+    shape: ResponseShape,
+    author: &Author,
+) -> ApiResult<Option<ExecuteOutcome>> {
+    let head = st.backend.head(repo, true).await?;
+    let tree: HashMap<String, (String, u64)> = st
+        .backend
+        .list_all(repo, &head)
+        .await?
+        .into_iter()
+        .map(|e| (e.path, (e.sha, e.size)))
+        .collect();
+    let resolved = match resolve_batch_against_tree(st, repo, &head, prep, &tree).await? {
+        BatchTreeCheck::Conflicts(conflicts) => {
             st.store
                 .audit(
                     &p.org.id,
                     &p.actor(),
-                    op.verb(),
-                    Some(path.as_str()),
+                    prep.action,
+                    Some(&prep.audit_path),
                     412,
                     Some(&head),
                 )
                 .await;
-            return Err(ApiError::PreconditionFailed {
-                sha: current.as_ref().map(|c| c.sha.clone()),
-                content: current.as_ref().and_then(|c| c.text()).map(str::to_owned),
-            });
+            if matches!(
+                shape,
+                ResponseShape::SinglePut | ResponseShape::SingleDelete
+            ) {
+                let target = if matches!(shape, ResponseShape::SinglePut) {
+                    prep.writes[0].path.as_str()
+                } else {
+                    prep.deletes[0].0.as_str()
+                };
+                let cur = st.backend.read_file(repo, &head, target).await?;
+                return Err(ApiError::PreconditionFailed {
+                    sha: cur.as_ref().map(|c| c.sha.clone()),
+                    content: cur.as_ref().and_then(|c| c.text()).map(str::to_owned),
+                });
+            }
+            return Ok(Some(ExecuteOutcome::BatchConflict { head, conflicts }));
         }
-
-        let (changes, created, summary) = match &op {
-            WriteOp::Put(content) => {
-                if let Some(c) = &current
-                    && &c.bytes == content
-                {
-                    return Ok((
-                        StatusCode::OK,
-                        json!({ "path": path.as_str(), "sha": c.sha, "cursor": head, "unchanged": true, "masked": masked }),
-                    ));
-                }
-                let old = current.as_ref().map(|c| c.bytes.len() as u64).unwrap_or(0);
-                if repo_size(st, &repo, &head).await? - old + content.len() as u64 > MAX_REPO_BYTES
-                {
-                    return Err(ApiError::TooLarge(format!(
-                        "the memory is limited to {} MB in total",
-                        MAX_REPO_BYTES / (1024 * 1024)
-                    )));
-                }
-                (
-                    vec![Change {
-                        path: path.to_string(),
-                        content: Some(content.clone()),
-                    }],
-                    current.is_none(),
-                    format!("put {path}"),
-                )
-            }
-            WriteOp::Delete => {
-                if current.is_none() {
-                    return Err(ApiError::NotFound);
-                }
-                (
-                    vec![Change {
-                        path: path.to_string(),
-                        content: None,
-                    }],
-                    false,
-                    format!("delete {path}"),
-                )
-            }
-            WriteOp::Move(to) => {
-                let Some(cur) = &current else {
-                    return Err(ApiError::NotFound);
-                };
-                if st
-                    .backend
-                    .read_file(&repo, &head, to.as_str())
-                    .await?
-                    .is_some()
-                {
-                    return Err(ApiError::Conflict(format!("{to} already exists")));
-                }
-                (
-                    vec![
-                        Change {
-                            path: to.to_string(),
-                            content: Some(cur.bytes.clone()),
-                        },
-                        Change {
-                            path: path.to_string(),
-                            content: None,
-                        },
-                    ],
-                    false,
-                    format!("mv {path} -> {to}"),
-                )
-            }
-        };
-
-        let message = format!("{}: {summary}\n\n{agent_trailer}", p.display_name());
-        let proposed: Vec<crate::policy::ProposedChange<'_>> = match &op {
-            WriteOp::Put(_) => vec![crate::policy::ProposedChange {
-                path: path.as_str(),
-                is_delete: false,
-                is_move: false,
-                existed_before: current.is_some(),
-            }],
-            WriteOp::Delete => vec![crate::policy::ProposedChange {
-                path: path.as_str(),
-                is_delete: true,
-                is_move: false,
-                existed_before: true,
-            }],
-            WriteOp::Move(to) => vec![
-                crate::policy::ProposedChange {
-                    path: to.as_str(),
-                    is_delete: false,
-                    is_move: true,
-                    existed_before: false,
-                },
-                crate::policy::ProposedChange {
-                    path: path.as_str(),
-                    is_delete: true,
-                    is_move: true,
-                    existed_before: true,
-                },
-            ],
-        };
-        let reasons = crate::policy::review_reasons(&p.who, &proposed);
-        if !reasons.is_empty()
-            && let Who::Agent {
-                id: author_id,
-                provider: author_provider,
-                ..
-            } = &p.who
-        {
-            let peers = st.store.active_peers(&p.org.id, author_id).await?;
-            let peer_providers: Vec<&str> = peers.iter().map(|a| a.provider.as_str()).collect();
-            let bulk = crate::policy::is_bulk_destructive(&proposed);
-            if let Some(quorum) =
-                crate::policy::quorum_for_peers(author_provider, &peer_providers, bulk)
-            {
-                let (stage_items, extra) = match &op {
-                    WriteOp::Put(content) => {
-                        let mut m = serde_json::Map::new();
-                        m.insert("path".into(), json!(path.as_str()));
-                        m.insert("sha".into(), json!(git_blob_sha(content)));
-                        m.insert("binary".into(), json!(as_text(content).is_none()));
-                        m.insert("masked".into(), json!(masked));
-                        m.insert("frontmatter_filled".into(), json!(frontmatter_filled));
-                        (
-                            vec![crate::review::StageItem {
-                                path: path.to_string(),
-                                from_path: None,
-                                op: if created { "create" } else { "modify" },
-                                base_sha: current.as_ref().map(|c| c.sha.clone()),
-                                content: Some(content.clone()),
-                                masked: masked.clone(),
-                            }],
-                            m,
-                        )
-                    }
-                    WriteOp::Delete => {
-                        let mut m = serde_json::Map::new();
-                        m.insert("path".into(), json!(path.as_str()));
-                        (
-                            vec![crate::review::StageItem {
-                                path: path.to_string(),
-                                from_path: None,
-                                op: "delete",
-                                base_sha: current.as_ref().map(|c| c.sha.clone()),
-                                content: None,
-                                masked: Vec::new(),
-                            }],
-                            m,
-                        )
-                    }
-                    WriteOp::Move(to) => {
-                        let cur = current.as_ref().expect("checked above");
-                        let mut m = serde_json::Map::new();
-                        m.insert("path".into(), json!(to.as_str()));
-                        m.insert("from".into(), json!(path.as_str()));
-                        (
-                            vec![
-                                crate::review::StageItem {
-                                    path: to.to_string(),
-                                    from_path: Some(path.to_string()),
-                                    op: "move_to",
-                                    base_sha: None,
-                                    content: Some(cur.bytes.clone()),
-                                    masked: Vec::new(),
-                                },
-                                crate::review::StageItem {
-                                    path: path.to_string(),
-                                    from_path: None,
-                                    op: "move_from",
-                                    base_sha: Some(cur.sha.clone()),
-                                    content: None,
-                                    masked: Vec::new(),
-                                },
-                            ],
-                            m,
-                        )
-                    }
-                };
-                let (status, body) = crate::review::enqueue(
-                    st,
-                    p,
-                    &repo,
-                    &head,
-                    op.verb(),
-                    &summary,
-                    &reasons,
-                    quorum,
-                    bulk,
-                    proposer_reason.as_deref(),
-                    &message,
-                    &stage_items,
-                    extra,
-                )
-                .await?;
-                if let Some(key) = &idem_key {
-                    st.store
-                        .save_idempotent(
-                            p.subject_id(),
-                            key,
-                            &request_sig,
-                            status.as_u16() as i64,
-                            &body.to_string(),
-                        )
-                        .await?;
-                }
-                return Ok((status, body));
-            }
+        BatchTreeCheck::NoOp => {
+            let (status, body) = noop_response_body(prep, shape, &head);
+            return Ok(Some(ExecuteOutcome::Done(status, body)));
         }
-
-        match st
-            .backend
-            .commit(&repo, &head, &changes, &author, &message)
-            .await?
-        {
-            CommitOutcome::Committed(sha) => {
-                let (agent_id, source) = match &p.who {
-                    Who::Owner => (None, "owner"),
-                    Who::Agent { id, .. } => (Some(id.as_str()), "direct"),
-                };
-                st.store
-                    .record_commit(
-                        &p.org.id,
-                        repo.repo_id,
-                        &sha,
-                        agent_id,
-                        &p.actor(),
-                        source,
-                        None,
-                    )
-                    .await;
-                st.store.count_write(p.subject_id()).await?;
-                let (status, body) = match &op {
-                    WriteOp::Put(content) => (
-                        if created {
-                            StatusCode::CREATED
-                        } else {
-                            StatusCode::OK
-                        },
-                        json!({
-                            "path": path.as_str(),
-                            "sha": git_blob_sha(content),
-                            "binary": as_text(content).is_none(),
-                            "masked": masked,
-                            "frontmatter_filled": frontmatter_filled,
-                            "cursor": sha,
-                        }),
-                    ),
-                    WriteOp::Delete => (
-                        StatusCode::OK,
-                        json!({ "path": path.as_str(), "deleted": true, "cursor": sha }),
-                    ),
-                    WriteOp::Move(to) => (
-                        StatusCode::OK,
-                        json!({ "path": to.as_str(), "from": path.as_str(), "cursor": sha }),
-                    ),
-                };
-                if let Some(key) = &idem_key {
-                    st.store
-                        .save_idempotent(
-                            p.subject_id(),
-                            key,
-                            &request_sig,
-                            status.as_u16() as i64,
-                            &body.to_string(),
-                        )
-                        .await?;
-                }
-                st.store
-                    .audit(
-                        &p.org.id,
-                        &p.actor(),
-                        op.verb(),
-                        Some(path.as_str()),
-                        status.as_u16(),
-                        Some(&sha),
-                    )
-                    .await;
-                return Ok((status, body));
-            }
-            CommitOutcome::NotFastForward => {
-                // Someone else's write landed between our read and commit. Back off and redo.
-                let base = 100u64 << attempt;
-                let jitter = rand::random::<u64>() % (base / 2 + 1);
-                tokio::time::sleep(Duration::from_millis(base / 2 + jitter)).await;
-            }
+        BatchTreeCheck::Ready(r) => r,
+    };
+    if let Some((status, body)) =
+        maybe_enqueue_review(st, p, repo, &head, prep, &tree, &resolved, shape).await?
+    {
+        return Ok(Some(ExecuteOutcome::Done(status, body)));
+    }
+    assert!(
+        !resolved.changes.is_empty(),
+        "direct commit must have changes"
+    );
+    match st
+        .backend
+        .commit(repo, &head, &resolved.changes, author, &prep.commit_message)
+        .await?
+    {
+        CommitOutcome::Committed(sha) => {
+            let (status, body) = commit_response_body(prep, shape, &sha);
+            record_direct_commit(st, p, repo, &sha, prep.action, &prep.audit_path, status).await?;
+            Ok(Some(ExecuteOutcome::Done(status, body)))
         }
+        CommitOutcome::NotFastForward => Ok(None),
+    }
+}
+
+async fn execute_batch(
+    st: &Shared,
+    p: &Principal,
+    repo: &RepoRef,
+    prep: &PreparedBatch,
+    shape: ResponseShape,
+) -> ApiResult<ExecuteOutcome> {
+    check_rate_limit(st, p).await?;
+    let author = p.author(&st.cfg.host());
+    for attempt in 0..MAX_CAS_ATTEMPTS {
+        if let Some(outcome) = try_execute_attempt(st, p, repo, prep, shape, &author).await? {
+            return Ok(outcome);
+        }
+        tokio::time::sleep(st.backoff.delay(attempt)).await;
     }
     Err(ApiError::Busy { retry_after: 5 })
 }
 
-fn file_path(uri: &Uri, prefix: &str) -> ApiResult<MemPath> {
-    let (raw, _) = raw_path(uri, prefix)?;
-    MemPath::parse(&raw, PathKind::File)
-}
+// ---- HTTP handlers ----
 
 fn json_response(status: StatusCode, body: Value) -> Response {
     let cursor = body["cursor"].as_str().unwrap_or("").to_owned();
-    with_cursor((status, Json(body)).into_response(), &cursor)
+    let mut resp = (status, Json(body)).into_response();
+    if let Ok(v) = cursor.parse()
+        && !cursor.is_empty()
+    {
+        resp.headers_mut().insert("x-cursor", v);
+    }
+    resp
 }
 
+fn batch_conflict_response(head: &str, conflicts: Vec<Value>) -> Response {
+    let resp = (
+        StatusCode::PRECONDITION_FAILED,
+        Json(json!({
+            "error": {
+                "code": "precondition_failed",
+                "message": "one or more files changed since you read them",
+                "conflicts": conflicts,
+            },
+            "cursor": head,
+        })),
+    )
+        .into_response();
+    with_cursor(resp, head)
+}
+
+/// `PUT /fs/{*path}`: runs as a one-file batch through the unified pipeline.
+/// Requires `If-Match: "<sha>"` for edits or `If-None-Match: *` for creates.
 pub async fn put(
     State(st): State<Shared>,
     p: Principal,
@@ -734,40 +1182,85 @@ pub async fn put(
     body: Bytes,
 ) -> ApiResult<Response> {
     p.check_csrf(header_str(&headers, "x-csrf").as_deref())?;
+    let repo = p.repo()?;
     let path = file_path(&uri, "/fs/")?;
-    let (status, body) = write(
-        &st,
-        &p,
-        &path,
-        WriteOp::Put(body.to_vec()),
+    let precondition = parse_precondition(
+        path.as_str(),
         if_match(&headers),
-        header_str(&headers, "idempotency-key"),
+        header_str(&headers, "if-none-match"),
+    )?;
+    if let Err(e) = crate::policy::check_agent_write_paths(&p.who, &[path.as_str()]) {
+        st.store
+            .audit(
+                &p.org.id,
+                &p.actor(),
+                "put",
+                Some(path.as_str()),
+                e.status().as_u16(),
+                None,
+            )
+            .await;
+        return Err(e);
+    }
+    let (bytes, masked) = match prepare_content(body.to_vec()) {
+        Ok(v) => v,
+        Err(e) => {
+            st.store
+                .audit(
+                    &p.org.id,
+                    &p.actor(),
+                    "put",
+                    Some(path.as_str()),
+                    e.status().as_u16(),
+                    None,
+                )
+                .await;
+            return Err(e);
+        }
+    };
+    let prep = build_prepared_batch(
+        &p,
+        vec![PreparedWrite {
+            path,
+            bytes,
+            precondition,
+            masked,
+        }],
+        Vec::new(),
+        Vec::new(),
+        "put",
         header_str(&headers, "x-reason"),
-    )
-    .await?;
-    Ok(json_response(status, body))
+    );
+    match execute_batch(&st, &p, &repo, &prep, ResponseShape::SinglePut).await? {
+        ExecuteOutcome::Done(status, body) => Ok(json_response(status, body)),
+        ExecuteOutcome::BatchConflict { head, conflicts } => {
+            Ok(batch_conflict_response(&head, conflicts))
+        }
+    }
 }
 
-pub async fn delete(
+/// `POST /batch`: atomic multi-file writes, deletes, and moves as one commit.
+pub async fn batch(
     State(st): State<Shared>,
     p: Principal,
-    uri: Uri,
     headers: HeaderMap,
+    body: Bytes,
 ) -> ApiResult<Response> {
     p.check_csrf(header_str(&headers, "x-csrf").as_deref())?;
-    let path = file_path(&uri, "/fs/")?;
-    let (status, body) = write(
-        &st,
-        &p,
-        &path,
-        WriteOp::Delete,
-        if_match(&headers),
-        header_str(&headers, "idempotency-key"),
-        header_str(&headers, "x-reason"),
-    )
-    .await?;
-    Ok(json_response(status, body))
+    let req: BatchRequest = serde_json::from_slice(&body).map_err(|e| {
+        ApiError::BadRequest(format!("expected JSON {{writes?, deletes?, moves?}}: {e}"))
+    })?;
+    let repo = p.repo()?;
+    let prep = prepare_batch(&st, &p, req, header_str(&headers, "x-reason")).await?;
+    match execute_batch(&st, &p, &repo, &prep, ResponseShape::Batch).await? {
+        ExecuteOutcome::Done(status, body) => Ok(json_response(status, body)),
+        ExecuteOutcome::BatchConflict { head, conflicts } => {
+            Ok(batch_conflict_response(&head, conflicts))
+        }
+    }
 }
+
+// ---- browser edit form ----
 
 #[derive(Deserialize, Default)]
 pub struct FsForm {
@@ -776,115 +1269,36 @@ pub struct FsForm {
     pub content: Option<String>,
     pub if_match: Option<String>,
     pub csrf: Option<String>,
-    pub idempotency_key: Option<String>,
     pub reason: Option<String>,
 }
 
-/// `POST /fs/<a>?mv=<b>` moves a file; a browser form posts here with `_method=PUT|DELETE`.
-pub async fn post(
-    State(st): State<Shared>,
-    p: Principal,
-    uri: Uri,
-    headers: HeaderMap,
-    Query(q): Query<FsQuery>,
-    body: Bytes,
-) -> ApiResult<Response> {
-    let path = file_path(&uri, "/fs/")?;
-    if let Some(to) = q.mv {
-        p.check_csrf(header_str(&headers, "x-csrf").as_deref())?;
-        let to = MemPath::parse(&to, PathKind::File)?;
-        let (status, body) = write(
-            &st,
-            &p,
-            &path,
-            WriteOp::Move(to),
-            if_match(&headers),
-            header_str(&headers, "idempotency-key"),
-            header_str(&headers, "x-reason"),
-        )
-        .await?;
-        return Ok(json_response(status, body));
-    }
-
-    let form: FsForm = serde_urlencoded::from_bytes(&body)
-        .map_err(|_| ApiError::BadRequest("expected a form or ?mv=".into()))?;
-    p.check_csrf(form.csrf.as_deref())?;
-    let expected = form.if_match.filter(|s| !s.is_empty());
-    let attempted = form
-        .content
-        .clone()
-        .unwrap_or_default()
-        .replace("\r\n", "\n");
-    let op = match form.method.as_deref() {
-        Some("PUT") => WriteOp::Put(attempted.clone().into_bytes()),
-        Some("DELETE") => WriteOp::Delete,
-        _ => return Err(ApiError::BadRequest("_method must be PUT or DELETE".into())),
-    };
-    let is_put = matches!(op, WriteOp::Put(_));
-    match write(
-        &st,
-        &p,
-        &path,
-        op,
-        expected,
-        form.idempotency_key,
-        form.reason,
-    )
-    .await
-    {
-        Ok((StatusCode::ACCEPTED, body)) => {
-            let review_id = body["review_id"].as_str().unwrap_or("");
-            let status_url = body["status_url"].as_str().unwrap_or("/reviews");
-            let reasons: Vec<String> = body["reasons"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect()
+fn render_queued_html(path: &MemPath, body: &Value) -> Response {
+    let review_id = body["review_id"].as_str().unwrap_or("");
+    let status_url = body["status_url"].as_str().unwrap_or("/reviews");
+    let reasons: Vec<String> = body["reasons"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let masked: Vec<String> = body["masked"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| {
+                    Some(format!(
+                        "masked {} on line {}",
+                        v["kind"].as_str()?,
+                        v["line"].as_u64()?
+                    ))
                 })
-                .unwrap_or_default();
-            let masked: Vec<String> = body["masked"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| {
-                            Some(format!(
-                                "masked {} on line {}",
-                                v["kind"].as_str()?,
-                                v["line"].as_u64()?
-                            ))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let page =
-                views::review_queued(path.as_str(), review_id, status_url, &reasons, &masked);
-            Ok((StatusCode::ACCEPTED, Html(page.into_string())).into_response())
-        }
-        Ok((status, body)) if body["masked"].as_array().is_some_and(|v| !v.is_empty()) => {
-            Ok(json_response(status, body))
-        }
-        Ok(_) if is_put => Ok(see_other(&format!("/fs/{path}"))),
-        Ok(_) => Ok(see_other(
-            &format!("/fs/{}/", path.parent()).replace("//", "/"),
-        )),
-        Err(ApiError::PreconditionFailed { sha, content }) => {
-            // Show the browser agent the current text, with its own edit below, to redo.
-            let csrf = p.csrf.clone().unwrap_or_default();
-            let page = views::edit_form(views::EditView {
-                path: path.as_str(),
-                content: content.as_deref().unwrap_or(""),
-                if_match: sha.as_deref(),
-                csrf: &csrf,
-                notice: Some(
-                    "Someone changed this file since you opened it. The current text is in the box; redo your edit on top of it and save again.",
-                ),
-                attempted: is_put.then_some(crate::secrets::mask(&attempted).0.as_str()),
-            });
-            Ok((StatusCode::PRECONDITION_FAILED, Html(page.into_string())).into_response())
-        }
-        Err(e) => Err(e),
-    }
+                .collect()
+        })
+        .unwrap_or_default();
+    let page = views::review_queued(path.as_str(), review_id, status_url, &reasons, &masked);
+    (StatusCode::ACCEPTED, Html(page.into_string())).into_response()
 }
 
 pub async fn edit(State(st): State<Shared>, p: Principal, uri: Uri) -> ApiResult<Response> {
@@ -916,459 +1330,101 @@ pub async fn edit(State(st): State<Shared>, p: Principal, uri: Uri) -> ApiResult
     Ok(Html(page.into_string()).into_response())
 }
 
-// ---- batch writes ----
-
-#[derive(Deserialize)]
-pub struct BatchWrite {
-    pub path: String,
-    /// Text content.
-    pub content: Option<String>,
-    /// Binary content, base64 (standard alphabet).
-    pub content_base64: Option<String>,
-    pub if_match: Option<String>,
+fn prepare_edit_form_batch(
+    p: &Principal,
+    path: MemPath,
+    form: &FsForm,
+    attempted: &str,
+) -> ApiResult<(PreparedBatch, ResponseShape)> {
+    let expected = form.if_match.clone().filter(|s| !s.is_empty());
+    match form.method.as_deref() {
+        Some("PUT") => {
+            crate::policy::check_agent_write_paths(&p.who, &[path.as_str()])?;
+            let (bytes, masked) = prepare_content(attempted.as_bytes().to_vec())?;
+            let precondition = match expected {
+                Some(sha) => Precondition::Match(sha),
+                None => Precondition::NoneMatch,
+            };
+            let prep = build_prepared_batch(
+                p,
+                vec![PreparedWrite {
+                    path,
+                    bytes,
+                    precondition,
+                    masked,
+                }],
+                Vec::new(),
+                Vec::new(),
+                "put",
+                form.reason.clone(),
+            );
+            Ok((prep, ResponseShape::SinglePut))
+        }
+        Some("DELETE") => {
+            crate::policy::check_agent_paths(&p.who, &[path.as_str()])?;
+            let prep = build_prepared_batch(
+                p,
+                Vec::new(),
+                vec![(path, expected)],
+                Vec::new(),
+                "delete",
+                form.reason.clone(),
+            );
+            Ok((prep, ResponseShape::SingleDelete))
+        }
+        _ => Err(ApiError::BadRequest("_method must be PUT or DELETE".into())),
+    }
 }
 
-#[derive(Deserialize)]
-pub struct BatchDelete {
-    pub path: String,
-    pub if_match: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub struct BatchRequest {
-    #[serde(default)]
-    pub writes: Vec<BatchWrite>,
-    #[serde(default)]
-    pub deletes: Vec<BatchDelete>,
-    /// Optional short description for the commit message.
-    pub message: Option<String>,
-}
-
-pub const BATCH_MAX_ITEMS: usize = 100;
-pub const BATCH_MAX_BINARIES: usize = 25;
-pub const BATCH_MAX_BYTES: usize = 30 * 1024 * 1024;
-
-/// `POST /batch`: many file writes and deletes as one commit (all or nothing). Counts as
-/// one write for rate limits. Meant for imports and multi-file updates.
-pub async fn batch(
+/// `POST /edit/{*path}`: browser edit/delete form submission routed through the unified batch pipeline.
+pub async fn edit_post(
     State(st): State<Shared>,
     p: Principal,
-    headers: HeaderMap,
+    uri: Uri,
     body: Bytes,
 ) -> ApiResult<Response> {
-    use base64::Engine;
-    p.check_csrf(header_str(&headers, "x-csrf").as_deref())?;
-    let req: BatchRequest = serde_json::from_slice(&body)
-        .map_err(|e| ApiError::BadRequest(format!("expected JSON {{writes, deletes}}: {e}")))?;
+    let path = file_path(&uri, "/edit/")?;
+    let form: FsForm = serde_urlencoded::from_bytes(&body)
+        .map_err(|_| ApiError::BadRequest("expected form submission".into()))?;
+    p.check_csrf(form.csrf.as_deref())?;
+    let attempted = form
+        .content
+        .clone()
+        .unwrap_or_default()
+        .replace("\r\n", "\n");
+    let (prep, shape) = prepare_edit_form_batch(&p, path.clone(), &form, &attempted)?;
+    let is_put = matches!(shape, ResponseShape::SinglePut);
     let repo = p.repo()?;
-    let n = req.writes.len() + req.deletes.len();
-    if n == 0 {
-        return Err(ApiError::Unprocessable("nothing to write".into()));
-    }
-    if n > BATCH_MAX_ITEMS {
-        return Err(ApiError::Unprocessable(format!(
-            "at most {BATCH_MAX_ITEMS} files per batch"
-        )));
-    }
-
-    // Validate everything before touching the repo.
-    let today = today_utc();
-    let actor = p.actor();
-    let mut writes = Vec::new();
-    let mut total = 0usize;
-    let mut binaries = 0usize;
-    for w in req.writes {
-        let path = MemPath::parse(&w.path, PathKind::File)?;
-        let bytes = match (w.content, w.content_base64) {
-            (Some(t), None) => t.into_bytes(),
-            (None, Some(b)) => base64::engine::general_purpose::STANDARD
-                .decode(b.trim())
-                .map_err(|_| {
-                    ApiError::Unprocessable(format!("{path}: content_base64 isn't valid base64"))
-                })?,
-            _ => {
-                return Err(ApiError::Unprocessable(format!(
-                    "{path}: give exactly one of content or content_base64"
-                )));
-            }
-        };
-        let (bytes, masked) = prepare_content(bytes).map_err(|e| match e {
-            ApiError::TooLarge(m) => ApiError::TooLarge(format!("{path}: {m}")),
-            other => other,
-        })?;
-        let (bytes, fm_filled) = if matches!(p.who, Who::Agent { .. }) {
-            crate::policy::ensure_frontmatter(path.as_str(), &actor, &today, bytes)
-        } else {
-            (bytes, Vec::new())
-        };
-        if as_text(&bytes).is_none() {
-            binaries += 1;
+    match execute_batch(&st, &p, &repo, &prep, shape).await {
+        Ok(ExecuteOutcome::Done(StatusCode::ACCEPTED, body)) => {
+            Ok(render_queued_html(&path, &body))
         }
-        total += bytes.len();
-        writes.push((
-            path,
-            bytes,
-            w.if_match.map(|m| m.trim_matches('"').to_owned()),
-            masked,
-            fm_filled,
-        ));
-    }
-    if binaries > BATCH_MAX_BINARIES {
-        return Err(ApiError::Unprocessable(format!(
-            "at most {BATCH_MAX_BINARIES} binary files per batch"
-        )));
-    }
-    if total > BATCH_MAX_BYTES {
-        return Err(ApiError::TooLarge(format!(
-            "a batch is limited to {} MB",
-            BATCH_MAX_BYTES / (1024 * 1024)
-        )));
-    }
-    let mut deletes: Vec<(MemPath, Option<String>)> = Vec::new();
-    for d in req.deletes {
-        deletes.push((
-            MemPath::parse(&d.path, PathKind::File)?,
-            d.if_match.map(|m| m.trim_matches('"').to_owned()),
-        ));
-    }
-    let mut seen = std::collections::HashSet::new();
-    for path in writes
-        .iter()
-        .map(|w| &w.0)
-        .chain(deletes.iter().map(|d| &d.0))
-    {
-        if !seen.insert(path.as_str()) {
-            return Err(ApiError::Unprocessable(format!(
-                "{path} appears twice in the batch"
-            )));
+        Ok(ExecuteOutcome::Done(status, body))
+            if body["masked"].as_array().is_some_and(|v| !v.is_empty()) =>
+        {
+            Ok(json_response(status, body))
         }
-    }
-    let write_paths: Vec<&str> = writes.iter().map(|w| w.0.as_str()).collect();
-    let delete_paths: Vec<&str> = deletes.iter().map(|d| d.0.as_str()).collect();
-    if let Err(e) = crate::policy::check_agent_paths(&p.who, &delete_paths)
-        .and_then(|_| crate::policy::check_agent_write_paths(&p.who, &write_paths))
-    {
-        st.store
-            .audit(
-                &p.org.id,
-                &p.actor(),
-                "batch",
-                Some("policy violation"),
-                e.status().as_u16(),
-                None,
-            )
-            .await;
-        return Err(e);
-    }
-
-    let idem_key = header_str(&headers, "idempotency-key");
-    let mut sig_parts: Vec<String> = writes
-        .iter()
-        .map(|(path, bytes, _, _, _)| format!("W:{path}:{}", git_blob_sha(bytes)))
-        .chain(deletes.iter().map(|(path, _)| format!("D:{path}")))
-        .collect();
-    sig_parts.sort_unstable();
-    let request_sig = format!(
-        "batch {n} {}",
-        crate::crypto::sha256(sig_parts.join("\n").as_bytes())
-            .iter()
-            .take(8)
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    );
-    if let Some(key) = &idem_key
-        && let Some((req, status, body)) = st.store.idempotent(p.subject_id(), key).await?
-    {
-        if req != request_sig {
-            return Err(ApiError::Unprocessable(
-                "Idempotency-Key was already used for a different request".into(),
-            ));
+        Ok(ExecuteOutcome::Done(_, _)) if is_put => Ok(see_other(&format!("/fs/{path}"))),
+        Ok(ExecuteOutcome::Done(_, _)) => Ok(see_other(
+            &format!("/fs/{}/", path.parent()).replace("//", "/"),
+        )),
+        Ok(ExecuteOutcome::BatchConflict { head, conflicts }) => {
+            Ok(batch_conflict_response(&head, conflicts))
         }
-        let status = StatusCode::from_u16(status as u16).unwrap_or(StatusCode::OK);
-        return Ok(json_response(
-            status,
-            serde_json::from_str(&body).unwrap_or(Value::Null),
-        ));
-    }
-    if st.store.writes_this_hour(p.subject_id()).await? >= st.cfg.writes_per_hour {
-        return Err(ApiError::RateLimited {
-            retry_after: (3600 - crate::now() % 3600) as u64,
-        });
-    }
-
-    let author = p.author(&st.cfg.host());
-    let trailer = match &p.who {
-        Who::Owner => format!("PAS-Owner: {}", p.org.id),
-        Who::Agent { id, .. } => format!("PAS-Agent: {id}"),
-    };
-    let what: String = crate::secrets::mask(req.message.as_deref().unwrap_or_default())
-        .0
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(120)
-        .collect();
-    let message = format!(
-        "{}: batch of {} write(s), {} delete(s){}{}\n\n{trailer}",
-        p.display_name(),
-        writes.len(),
-        deletes.len(),
-        if what.is_empty() { "" } else { ": " },
-        what
-    );
-
-    let written = writes
-        .iter()
-        .map(|(path, bytes, _, masked, fm_filled)| {
-            json!({
-                "path": path.as_str(),
-                "sha": git_blob_sha(bytes),
-                "binary": as_text(bytes).is_none(),
-                "masked": masked,
-                "frontmatter_filled": fm_filled,
-            })
-        })
-        .collect::<Vec<_>>();
-    for attempt in 0..5u32 {
-        let head = st.backend.head(&repo, true).await?;
-        // One tree listing gives every file's current sha.
-        let tree: std::collections::HashMap<String, (String, u64)> = st
-            .backend
-            .list_all(&repo, &head)
-            .await?
-            .into_iter()
-            .map(|e| (e.path, (e.sha, e.size)))
-            .collect();
-        let mut conflicts = Vec::new();
-        for (path, _, want, _, _) in &writes {
-            let cur = tree.get(path.as_str()).map(|(s, _)| s);
-            if want.as_ref().is_some_and(|w| cur != Some(w)) {
-                conflicts.push(json!({ "path": path.as_str(), "sha": cur }));
-            }
-        }
-        for (path, want) in &deletes {
-            let cur = tree.get(path.as_str()).map(|(s, _)| s);
-            if cur.is_none() {
-                return Err(ApiError::Unprocessable(format!(
-                    "{path}: no such file to delete"
-                )));
-            }
-            if want.as_ref().is_some_and(|w| cur != Some(w)) {
-                conflicts.push(json!({ "path": path.as_str(), "sha": cur }));
-            }
-        }
-        if !conflicts.is_empty() {
-            st.store
-                .audit(&p.org.id, &p.actor(), "batch", None, 412, Some(&head))
-                .await;
-            let mut resp = (
-                StatusCode::PRECONDITION_FAILED,
-                Json(json!({ "error": {
-                    "code": "precondition_failed",
-                    "message": "some files changed since you read them; re-read them, redo those edits, and resend",
-                    "conflicts": conflicts,
-                }})),
-            )
-                .into_response();
-            resp = with_cursor(resp, &head);
-            return Ok(resp);
-        }
-        let current_total: u64 = tree.values().map(|(_, s)| *s).sum();
-        let replaced: u64 = writes
-            .iter()
-            .filter_map(|(p, _, _, _, _)| tree.get(p.as_str()).map(|(_, s)| *s))
-            .sum();
-        if current_total - replaced + total as u64 > MAX_REPO_BYTES {
-            return Err(ApiError::TooLarge(format!(
-                "the memory is limited to {} MB in total",
-                MAX_REPO_BYTES / (1024 * 1024)
-            )));
-        }
-
-        let eff_writes: Vec<_> = writes
-            .iter()
-            .filter(|(path, bytes, _, _, _)| {
-                tree.get(path.as_str()).map(|(s, _)| s) != Some(&git_blob_sha(bytes))
-            })
-            .collect();
-        let mut changes: Vec<Change> = eff_writes
-            .iter()
-            .map(|(path, bytes, _, _, _)| Change {
-                path: path.to_string(),
-                content: Some(bytes.clone()),
-            })
-            .collect();
-        changes.extend(deletes.iter().map(|(path, _)| Change {
-            path: path.to_string(),
-            content: None,
-        }));
-        if changes.is_empty() {
-            return Ok(json_response(
-                StatusCode::OK,
-                json!({ "cursor": head, "unchanged": true, "written": written, "deleted": [] }),
-            ));
-        }
-
-        let mut proposed: Vec<crate::policy::ProposedChange<'_>> = eff_writes
-            .iter()
-            .map(|(path, _, _, _, _)| crate::policy::ProposedChange {
+        Err(ApiError::PreconditionFailed { sha, content }) => {
+            let csrf = p.csrf.clone().unwrap_or_default();
+            let page = views::edit_form(views::EditView {
                 path: path.as_str(),
-                is_delete: false,
-                is_move: false,
-                existed_before: tree.contains_key(path.as_str()),
-            })
-            .collect();
-        proposed.extend(
-            deletes
-                .iter()
-                .map(|(path, _)| crate::policy::ProposedChange {
-                    path: path.as_str(),
-                    is_delete: true,
-                    is_move: false,
-                    existed_before: true,
-                }),
-        );
-        let reasons = crate::policy::review_reasons(&p.who, &proposed);
-        if !reasons.is_empty()
-            && let Who::Agent {
-                id: author_id,
-                provider: author_provider,
-                ..
-            } = &p.who
-        {
-            let peers = st.store.active_peers(&p.org.id, author_id).await?;
-            let peer_providers: Vec<&str> = peers.iter().map(|a| a.provider.as_str()).collect();
-            let bulk = crate::policy::is_bulk_destructive(&proposed);
-            if let Some(quorum) =
-                crate::policy::quorum_for_peers(author_provider, &peer_providers, bulk)
-            {
-                let mut stage_items: Vec<crate::review::StageItem> = eff_writes
-                    .iter()
-                    .map(|(path, bytes, _, masked, _)| {
-                        let base_sha = tree.get(path.as_str()).map(|(s, _)| s.clone());
-                        crate::review::StageItem {
-                            path: path.to_string(),
-                            from_path: None,
-                            op: if base_sha.is_some() {
-                                "modify"
-                            } else {
-                                "create"
-                            },
-                            base_sha,
-                            content: Some(bytes.clone()),
-                            masked: masked.clone(),
-                        }
-                    })
-                    .collect();
-                stage_items.extend(deletes.iter().map(|(path, _)| crate::review::StageItem {
-                    path: path.to_string(),
-                    from_path: None,
-                    op: "delete",
-                    base_sha: tree.get(path.as_str()).map(|(s, _)| s.clone()),
-                    content: None,
-                    masked: Vec::new(),
-                }));
-                let mut extra = serde_json::Map::new();
-                extra.insert("written".into(), json!(written));
-                extra.insert(
-                    "deleted".into(),
-                    json!(
-                        deletes
-                            .iter()
-                            .map(|(path, _)| path.as_str())
-                            .collect::<Vec<_>>()
-                    ),
-                );
-                let summary = format!(
-                    "batch of {} write(s), {} delete(s)",
-                    eff_writes.len(),
-                    deletes.len()
-                );
-                let proposer_reason = sanitize_reason(
-                    req.message
-                        .clone()
-                        .or_else(|| header_str(&headers, "x-reason")),
-                );
-                let (status, body) = crate::review::enqueue(
-                    &st,
-                    &p,
-                    &repo,
-                    &head,
-                    "batch",
-                    &summary,
-                    &reasons,
-                    quorum,
-                    bulk,
-                    proposer_reason.as_deref(),
-                    &message,
-                    &stage_items,
-                    extra,
-                )
-                .await?;
-                if let Some(key) = &idem_key {
-                    st.store
-                        .save_idempotent(
-                            p.subject_id(),
-                            key,
-                            &request_sig,
-                            status.as_u16() as i64,
-                            &body.to_string(),
-                        )
-                        .await?;
-                }
-                return Ok(json_response(status, body));
-            }
+                content: content.as_deref().unwrap_or(""),
+                if_match: sha.as_deref(),
+                csrf: &csrf,
+                notice: Some(
+                    "Someone changed this file since you opened it. The current text is in the box; redo your edit on top of it and save again.",
+                ),
+                attempted: is_put.then_some(crate::secrets::mask(&attempted).0.as_str()),
+            });
+            Ok((StatusCode::PRECONDITION_FAILED, Html(page.into_string())).into_response())
         }
-
-        match st
-            .backend
-            .commit(&repo, &head, &changes, &author, &message)
-            .await?
-        {
-            CommitOutcome::Committed(sha) => {
-                let (agent_id, source) = match &p.who {
-                    Who::Owner => (None, "owner"),
-                    Who::Agent { id, .. } => (Some(id.as_str()), "direct"),
-                };
-                st.store
-                    .record_commit(
-                        &p.org.id,
-                        repo.repo_id,
-                        &sha,
-                        agent_id,
-                        &p.actor(),
-                        source,
-                        None,
-                    )
-                    .await;
-                st.store.count_write(p.subject_id()).await?;
-                let body = json!({
-                    "cursor": sha,
-                    "written": written,
-                    "deleted": deletes.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(),
-                });
-                if let Some(key) = &idem_key {
-                    st.store
-                        .save_idempotent(p.subject_id(), key, &request_sig, 200, &body.to_string())
-                        .await?;
-                }
-                st.store
-                    .audit(
-                        &p.org.id,
-                        &p.actor(),
-                        "batch",
-                        Some(&format!("{} files", changes.len())),
-                        200,
-                        Some(&sha),
-                    )
-                    .await;
-                return Ok(json_response(StatusCode::OK, body));
-            }
-            CommitOutcome::NotFastForward => {
-                let base = 100u64 << attempt;
-                let jitter = rand::random::<u64>() % (base / 2 + 1);
-                tokio::time::sleep(Duration::from_millis(base / 2 + jitter)).await;
-            }
-        }
+        Err(e) => Err(e),
     }
-    Err(ApiError::Busy { retry_after: 5 })
 }
