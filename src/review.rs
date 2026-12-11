@@ -238,7 +238,7 @@ async fn compute_item_diff(
     (diff, false)
 }
 
-async fn build_previews(
+pub(crate) async fn build_previews(
     st: &Shared,
     current_repo: Option<&RepoRef>,
     rev: &Review,
@@ -584,12 +584,7 @@ fn approved_vote_response(
     with_cursor(resp, sha)
 }
 
-async fn apply_approve_vote(
-    st: &Shared,
-    p: &Principal,
-    rev: &Review,
-    wants_html: bool,
-) -> ApiResult<Response> {
+async fn approve_review_commit(st: &Shared, p: &Principal, rev: &Review) -> ApiResult<String> {
     let repo = p.repo()?;
     if repo.repo_id != rev.repo_id {
         return Err(ApiError::Conflict(
@@ -635,9 +630,7 @@ async fn apply_approve_vote(
     )
     .await
     {
-        Ok(sha) => Ok(approved_vote_response(
-            &p.who, &rev.id, &approver, &sha, wants_html,
-        )),
+        Ok(sha) => Ok(sha),
         Err(e) => {
             let terminal = matches!(
                 e,
@@ -651,6 +644,22 @@ async fn apply_approve_vote(
             Err(e)
         }
     }
+}
+
+async fn apply_approve_vote(
+    st: &Shared,
+    p: &Principal,
+    rev: &Review,
+    wants_html: bool,
+) -> ApiResult<Response> {
+    let sha = approve_review_commit(st, p, rev).await?;
+    Ok(approved_vote_response(
+        &p.who,
+        &rev.id,
+        &p.actor(),
+        &sha,
+        wants_html,
+    ))
 }
 
 async fn load_votable_review(st: &Shared, p: &Principal, id: &str) -> ApiResult<Review> {
@@ -669,6 +678,104 @@ async fn load_votable_review(st: &Shared, p: &Principal, id: &str) -> ApiResult<
         return Err(ApiError::Conflict("review is no longer pending".into()));
     }
     Ok(rev)
+}
+
+async fn record_agent_vote(
+    st: &Shared,
+    p: &Principal,
+    review_id: &str,
+    decision: &str,
+    reason: Option<&str>,
+) -> ApiResult<()> {
+    if let Who::Agent {
+        id: voter_id,
+        name: voter_name,
+        provider: voter_provider,
+    } = &p.who
+    {
+        let inserted = st
+            .store
+            .add_review_vote(
+                review_id,
+                voter_id,
+                voter_name,
+                voter_provider,
+                decision,
+                reason,
+            )
+            .await?;
+        if !inserted {
+            return Err(ApiError::Conflict(
+                "you already voted on this review".into(),
+            ));
+        }
+        st.store
+            .audit(
+                &p.org.id,
+                &p.actor(),
+                "review_vote",
+                Some(&format!("{review_id} ({decision})")),
+                200,
+                None,
+            )
+            .await;
+    }
+    Ok(())
+}
+
+/// Internal MCP entrypoint for casting a vote (`approve` or `reject`) on a pending review.
+pub(crate) async fn vote_value(
+    st: &Shared,
+    p: &Principal,
+    id: &str,
+    decision: &str,
+    reason: Option<String>,
+) -> ApiResult<Value> {
+    let decision = decision.trim().to_ascii_lowercase();
+    if decision != "approve" && decision != "reject" {
+        return Err(ApiError::BadRequest(
+            "decision must be \"approve\" or \"reject\"".into(),
+        ));
+    }
+    let rev = load_votable_review(st, p, id).await?;
+    let reason = sanitize_vote_reason(reason);
+    record_agent_vote(st, p, &rev.id, &decision, reason.as_deref()).await?;
+    if decision == "reject" {
+        let decided_by = p.actor();
+        let note = match (&p.who, reason.as_deref()) {
+            (Who::Owner, r) => r.map(str::to_owned),
+            (Who::Agent { name, .. }, r) => Some(format!("{name}: {}", r.unwrap_or("rejected"))),
+        };
+        if !st
+            .store
+            .reject_review(&rev.id, &p.org.id, &decided_by, note.as_deref())
+            .await?
+        {
+            return Err(ApiError::Conflict("review is no longer pending".into()));
+        }
+        st.store
+            .audit(
+                &p.org.id,
+                &decided_by,
+                "review_rejected",
+                Some(&format!("{} ({})", rev.id, rev.summary)),
+                200,
+                None,
+            )
+            .await;
+        return Ok(json!({
+            "id": rev.id, "status": "rejected", "decision": "reject",
+            "decided_by": decided_by, "note": note
+        }));
+    }
+    let sha = approve_review_commit(st, p, &rev).await?;
+    Ok(json!({
+        "id": rev.id,
+        "status": "approved",
+        "decision": "approve",
+        "decided_by": p.actor(),
+        "cursor": sha,
+    }))
 }
 
 /// `POST /reviews/{id}/vote`: unified vote endpoint for both peer agents and the owner.
@@ -982,7 +1089,7 @@ pub async fn status(
     }
 }
 
-fn peer_entry_json(entry: &PeerReviewEntry) -> Value {
+pub(crate) fn peer_entry_json(entry: &PeerReviewEntry) -> Value {
     let rev = &entry.review;
     json!({
         "id": rev.id,
@@ -1020,7 +1127,7 @@ fn review_summary_json(rev: &Review) -> Value {
     })
 }
 
-fn vote_json(v: &ReviewVote) -> Value {
+pub(crate) fn vote_json(v: &ReviewVote) -> Value {
     json!({
         "agent": v.agent_name,
         "provider": v.agent_provider,

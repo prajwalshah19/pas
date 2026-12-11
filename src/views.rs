@@ -919,3 +919,73 @@ pub fn undo_page(v: UndoView) -> Markup {
         },
     )
 }
+
+pub struct OAuthConsentView<'a> {
+    pub client_name: &'a str,
+    pub client_id: &'a str,
+    pub redirect_uri: &'a str,
+    pub redirect_host: &'a str,
+    pub state: Option<&'a str>,
+    pub code_challenge: &'a str,
+    pub resource: Option<&'a str>,
+    pub requested_scope: &'a str,
+    pub agents: &'a [Agent],
+    pub csrf: &'a str,
+    pub error: Option<&'a str>,
+}
+
+fn oauth_agent_picker(agents: &[Agent]) -> Markup {
+    html! {
+        h2 { "1. Bind to an agent" }
+        @if !agents.is_empty() {
+            p {
+                label {
+                    "Existing agent "
+                    select name="agent_id" {
+                        option value="" { "— or create new below —" }
+                        @for a in agents { option value=(a.id) { (a.name) " (" (a.provider) ")" } }
+                    }
+                }
+            }
+        }
+        p { label { "Or create a new agent name " input name="new_agent_name" placeholder="e.g. chatgpt, claude, grok"; } }
+    }
+}
+
+pub fn oauth_consent(v: OAuthConsentView<'_>) -> Markup {
+    let default_read_only = v.requested_scope == "read";
+    page(
+        "Authorize MCP client",
+        Some("/"),
+        Some(admin_nav()),
+        html! {
+            h1 { "Authorize " (v.client_name) }
+            p {
+                "An MCP client wants access to your PAS memory and will redirect back to "
+                code { (v.redirect_host) } "."
+            }
+            @if let Some(e) = v.error { p class="note" { (e) } }
+            form method="post" action="/oauth/authorize" {
+                input type="hidden" name="csrf" value=(v.csrf);
+                input type="hidden" name="client_id" value=(v.client_id);
+                input type="hidden" name="redirect_uri" value=(v.redirect_uri);
+                input type="hidden" name="code_challenge" value=(v.code_challenge);
+                @if let Some(s) = v.state { input type="hidden" name="state" value=(s); }
+                @if let Some(r) = v.resource { input type="hidden" name="resource" value=(r); }
+                (oauth_agent_picker(v.agents))
+                h2 { "2. Permissions" }
+                p { label { input type="radio" name="scope" value="read write" checked[!default_read_only]; " Read + write (protected paths, deletes, and moves still require review)" } }
+                p { label { input type="radio" name="scope" value="read" checked[default_read_only]; " Read-only" } }
+                h2 { "3. Optional folder exclusions" }
+                p { label { input type="checkbox" name="deny_accounts" value="1"; " Hide " code { "accounts/" } " from this client" } }
+                p { label { input type="checkbox" name="deny_sources" value="1"; " Hide " code { "sources/" } " from this client" } }
+                hr;
+                p {
+                    button name="decision" value="approve" { "Approve" }
+                    " "
+                    button name="decision" value="deny" { "Deny" }
+                }
+            }
+        },
+    )
+}

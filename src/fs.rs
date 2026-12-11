@@ -1143,6 +1143,79 @@ async fn execute_batch(
     Err(ApiError::Busy { retry_after: 5 })
 }
 
+/// Internal MCP entrypoint for single-file write through the unified batch pipeline.
+pub(crate) async fn put_value(
+    st: &Shared,
+    p: &Principal,
+    raw_path: &str,
+    content: Vec<u8>,
+    if_match_val: Option<String>,
+    if_none_match_val: Option<String>,
+    reason: Option<String>,
+) -> ApiResult<(StatusCode, Value)> {
+    let repo = p.repo()?;
+    let path = MemPath::parse(raw_path, PathKind::File)?;
+    let precondition = parse_precondition(path.as_str(), if_match_val, if_none_match_val)?;
+    if let Err(e) = crate::policy::check_agent_write_paths(&p.who, &[path.as_str()]) {
+        st.store
+            .audit(
+                &p.org.id,
+                &p.actor(),
+                "put",
+                Some(path.as_str()),
+                e.status().as_u16(),
+                None,
+            )
+            .await;
+        return Err(e);
+    }
+    let (bytes, masked) = prepare_content(content)?;
+    let prep = build_prepared_batch(
+        p,
+        vec![PreparedWrite {
+            path,
+            bytes,
+            precondition,
+            masked,
+        }],
+        Vec::new(),
+        Vec::new(),
+        "put",
+        reason,
+    );
+    match execute_batch(st, p, &repo, &prep, ResponseShape::SinglePut).await? {
+        ExecuteOutcome::Done(status, body) => Ok((status, body)),
+        ExecuteOutcome::BatchConflict { head, conflicts } => Ok((
+            StatusCode::PRECONDITION_FAILED,
+            json!({
+                "error": { "code": "precondition_failed", "conflicts": conflicts },
+                "cursor": head,
+            }),
+        )),
+    }
+}
+
+/// Internal MCP entrypoint for atomic multi-file writes, deletes, and moves.
+pub(crate) async fn batch_value(
+    st: &Shared,
+    p: &Principal,
+    req: BatchRequest,
+    reason: Option<String>,
+) -> ApiResult<(StatusCode, Value)> {
+    let repo = p.repo()?;
+    let prep = prepare_batch(st, p, req, reason).await?;
+    match execute_batch(st, p, &repo, &prep, ResponseShape::Batch).await? {
+        ExecuteOutcome::Done(status, body) => Ok((status, body)),
+        ExecuteOutcome::BatchConflict { head, conflicts } => Ok((
+            StatusCode::PRECONDITION_FAILED,
+            json!({
+                "error": { "code": "precondition_failed", "conflicts": conflicts },
+                "cursor": head,
+            }),
+        )),
+    }
+}
+
 // ---- HTTP handlers ----
 
 fn json_response(status: StatusCode, body: Value) -> Response {

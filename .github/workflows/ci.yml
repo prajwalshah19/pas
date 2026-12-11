@@ -31,7 +31,7 @@ jobs:
       - name: Deterministic simulation sweep
         env:
           PAS_DST_SEEDS: "50"
-        run: cargo test --locked --test dst dst_simulation
+        run: cargo test --locked --test dst
 
   deploy:
     needs: check

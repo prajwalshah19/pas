@@ -11,6 +11,8 @@ pub mod crypto;
 pub mod error;
 pub mod fs;
 pub mod login;
+pub mod mcp;
+pub mod oauth;
 pub mod policy;
 pub mod prompts;
 pub mod repo;
@@ -104,9 +106,44 @@ fn admin_routes() -> Router<Shared> {
         .route("/webhooks/github", post(webhooks::github))
 }
 
+fn mcp_routes() -> Router<Shared> {
+    Router::new()
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(oauth::protected_resource_metadata),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(oauth::protected_resource_metadata),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oauth::authorization_server_metadata),
+        )
+        .route(
+            "/.well-known/openid-configuration",
+            get(oauth::authorization_server_metadata),
+        )
+        .route("/oauth/register", post(oauth::register))
+        .route(
+            "/oauth/authorize",
+            get(oauth::authorize_get).post(oauth::authorize_post),
+        )
+        .route("/oauth/token", post(oauth::token))
+        .route(
+            "/mcp",
+            post(mcp::post_mcp)
+                .get(mcp::get_mcp)
+                .delete(mcp::delete_mcp)
+                .options(mcp::options_mcp)
+                .layer(DefaultBodyLimit::max(types::MAX_TEXT_BYTES + 256 * 1024)),
+        )
+}
+
 pub fn router(st: Shared) -> Router {
     admin_routes()
         .merge(agent_routes())
+        .merge(mcp_routes())
         .layer(DefaultBodyLimit::max(300 * 1024))
         // A handler panic becomes a normal 500 instead of a dropped connection.
         .layer(CatchPanicLayer::custom(

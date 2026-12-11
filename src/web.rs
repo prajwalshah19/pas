@@ -6,6 +6,7 @@ use axum_extra::extract::cookie::{Cookie, SameSite};
 
 pub const SESSION_COOKIE: &str = "pas_session";
 pub const OAUTH_COOKIE: &str = "pas_oauth";
+pub const OAUTH_RETURN_COOKIE: &str = "pas_oauth_return";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fmt {
@@ -74,6 +75,27 @@ pub fn oauth_cookie(value: String, secure: bool) -> Cookie<'static> {
         .path("/auth/github")
         .max_age(time_duration(600))
         .build()
+}
+
+/// Stores an internal `/oauth/authorize?...` return path across GitHub or dev admin sign-in.
+pub fn oauth_return_cookie(value: String, secure: bool) -> Cookie<'static> {
+    Cookie::build((OAUTH_RETURN_COOKIE, value))
+        .http_only(true)
+        .secure(secure)
+        .same_site(SameSite::Lax)
+        .path("/")
+        .max_age(time_duration(600))
+        .build()
+}
+
+/// Only allows returning to an internal `/oauth/authorize?...` path (never an open redirect).
+pub fn safe_oauth_return(raw: Option<&str>) -> Option<String> {
+    let s = raw?;
+    if s.starts_with("/oauth/authorize?") && !s.starts_with("//") && !s.contains(['\r', '\n']) {
+        Some(s.to_owned())
+    } else {
+        None
+    }
 }
 
 pub fn removal(name: &'static str, path: &'static str) -> Cookie<'static> {

@@ -116,7 +116,7 @@ async fn authenticate(parts: &Parts, st: &Shared) -> Result<Principal, ApiError>
     }
 }
 
-async fn api_key_principal(st: &Shared, rest: &str) -> Result<Principal, ApiError> {
+pub(crate) async fn api_key_principal(st: &Shared, rest: &str) -> Result<Principal, ApiError> {
     let (id, secret) = rest.split_once('_').ok_or(ApiError::Unauthorized)?;
     let key = st.store.api_key(id).await?.ok_or(ApiError::Unauthorized)?;
     if !ct_eq(&sha256(secret.as_bytes()), &key.secret_hash) {
@@ -162,7 +162,7 @@ async fn session_principal(
     }
 }
 
-async fn agent_principal(
+pub(crate) async fn agent_principal(
     st: &Shared,
     agent_id: &str,
     csrf: Option<String>,

@@ -1133,3 +1133,696 @@ async fn committing_lease_crash_recovery() {
     assert_eq!(rev.status_enum(), ReviewStatus::Approved);
     assert!(rev.commit_sha.is_some());
 }
+
+// ---- MCP + OAuth 2.1 Deterministic Simulation ----
+
+struct McpClient {
+    name: String,
+    agent_id: String,
+    client_id: Option<String>,
+    access_token: String,
+    refresh_token: Option<String>,
+    can_write: bool,
+    deny_accounts: bool,
+    last_cursor: Option<String>,
+}
+
+fn pkce_challenge(verifier: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(pas::crypto::sha256(verifier.as_bytes()))
+}
+
+async fn oauth_register_client(sim: &Sim, name: &str, redirect_uri: &str) -> String {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/oauth/register")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({ "client_name": name, "redirect_uris": [redirect_uri] }).to_string(),
+        ))
+        .unwrap();
+    let (st, txt) = sim.req(req).await;
+    assert_eq!(st, StatusCode::CREATED, "DCR failed: {txt}");
+    serde_json::from_str::<Value>(&txt).unwrap()["client_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn oauth_authorize_and_exchange(
+    sim: &Sim,
+    client_id: &str,
+    redirect_uri: &str,
+    agent_id: &str,
+    scope: &str,
+    deny_accounts: bool,
+) -> (String, String) {
+    let verifier = format!(
+        "verifier_{}_{}_0123456789abcdefghijklmnopqrstuvwxyz",
+        sim.seed, agent_id
+    );
+    let challenge = pkce_challenge(&verifier);
+    let resource = "http://localhost:8080/mcp";
+
+    // GET /oauth/authorize must render consent form with CSP allowing redirect origin.
+    let get_uri = format!(
+        "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&code_challenge={}&code_challenge_method=S256&state=st1&resource={}&r=1",
+        urlencoding::encode(client_id),
+        urlencoding::encode(redirect_uri),
+        urlencoding::encode(&challenge),
+        urlencoding::encode(resource),
+    );
+    let resp = sim
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&get_uri)
+                .header("cookie", &sim.owner_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let csp = resp
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        csp.contains("form-action 'self' https://chatgpt.com")
+            || csp.contains("form-action 'self' https://claude.ai"),
+        "missing redirect origin in CSP: {csp}"
+    );
+
+    // POST /oauth/authorize approves and redirects with single-use code.
+    let mut form = format!(
+        "csrf={}&client_id={}&redirect_uri={}&code_challenge={}&state=st1&resource={}&agent_id={}&scope={}&decision=approve",
+        urlencoding::encode(&sim.owner_csrf),
+        urlencoding::encode(client_id),
+        urlencoding::encode(redirect_uri),
+        urlencoding::encode(&challenge),
+        urlencoding::encode(resource),
+        urlencoding::encode(agent_id),
+        urlencoding::encode(scope),
+    );
+    if deny_accounts {
+        form.push_str("&deny_accounts=1");
+    }
+    let post_resp = sim
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/authorize")
+                .header("cookie", &sim.owner_cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), StatusCode::SEE_OTHER);
+    let loc = post_resp
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(loc.starts_with(redirect_uri), "unexpected redirect: {loc}");
+    let code = loc
+        .split("code=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // Exchange code with PKCE verifier -> access + refresh tokens.
+    let token_form = format!(
+        "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={}&resource={}",
+        urlencoding::encode(&code),
+        urlencoding::encode(redirect_uri),
+        urlencoding::encode(client_id),
+        urlencoding::encode(&verifier),
+        urlencoding::encode(resource),
+    );
+    let (st, txt) = sim
+        .req(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(token_form.clone()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "token exchange failed: {txt}");
+    let v: Value = serde_json::from_str(&txt).unwrap();
+    let access = v["access_token"].as_str().unwrap().to_owned();
+    let refresh = v["refresh_token"].as_str().unwrap().to_owned();
+
+    // Single-use code replay MUST fail.
+    let (st_replay, _) = sim
+        .req(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(token_form))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st_replay, StatusCode::BAD_REQUEST);
+    (access, refresh)
+}
+
+async fn mcp_call(
+    sim: &Sim,
+    token: &str,
+    method: &str,
+    params: Value,
+    origin: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut b = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("accept", "application/json");
+    if let Some(o) = origin {
+        b = b.header("origin", o);
+    }
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    let (st, txt) = sim.req(b.body(Body::from(body.to_string())).unwrap()).await;
+    let parsed = serde_json::from_str(&txt).unwrap_or_else(|_| json!({ "raw": txt }));
+    (st, parsed)
+}
+
+async fn run_mcp_oauth_seed(seed: u64, steps: usize) {
+    let mut sim = Sim::new(seed).await;
+
+    // 1. Discovery metadata & 401 WWW-Authenticate challenge + Origin & method guards.
+    let (st_prm, txt_prm) = sim
+        .req(
+            Request::builder()
+                .uri("/.well-known/oauth-protected-resource")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st_prm, StatusCode::OK);
+    let prm: Value = serde_json::from_str(&txt_prm).unwrap();
+    assert_eq!(prm["resource"], "http://localhost:8080/mcp");
+
+    let (st_asm, txt_asm) = sim
+        .req(
+            Request::builder()
+                .uri("/.well-known/oauth-authorization-server")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st_asm, StatusCode::OK);
+    let asm: Value = serde_json::from_str(&txt_asm).unwrap();
+    assert_eq!(asm["code_challenge_methods_supported"], json!(["S256"]));
+
+    let unauth = sim
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let www = unauth
+        .headers()
+        .get("www-authenticate")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(www.contains("resource_metadata="), "{www}");
+
+    // Untrusted browser origin -> 403.
+    let (st_bad_origin, _) = mcp_call(
+        &sim,
+        &sim.agents[2].key,
+        "ping",
+        json!({}),
+        Some("https://evil.example"),
+    )
+    .await;
+    assert_eq!(st_bad_origin, StatusCode::FORBIDDEN);
+
+    // DCR rejects plain HTTP non-loopback redirect URI.
+    let (st_bad_dcr, _) = sim
+        .req(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/register")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "client_name": "Evil", "redirect_uris": ["http://evil.example/cb"] })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st_bad_dcr, StatusCode::BAD_REQUEST);
+
+    // Seed an accounts/ file to test deny_accounts exfiltration protection.
+    let (st_seed, txt_seed) = sim
+        .req(
+            Request::builder()
+                .method("PUT")
+                .uri("/fs/accounts/bank.md")
+                .header("authorization", format!("Bearer {}", sim.agents[2].key))
+                .header("if-none-match", "*")
+                .body(Body::from("# Bank\nRouting info.\n"))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st_seed, StatusCode::CREATED, "{txt_seed}");
+    if let Some(c) = serde_json::from_str::<Value>(&txt_seed).unwrap()["cursor"].as_str() {
+        sim.observed_commits.insert(c.to_owned());
+    }
+
+    // 2. Register & authorize ChatGPT (read+write, deny accounts/) and Claude (read-only),
+    //    plus Grok via static PAS API key.
+    let chatgpt_cid = oauth_register_client(
+        &sim,
+        "ChatGPT",
+        "https://chatgpt.com/connector_platform_oauth_redirect",
+    )
+    .await;
+    let (chatgpt_at, chatgpt_rt) = oauth_authorize_and_exchange(
+        &sim,
+        &chatgpt_cid,
+        "https://chatgpt.com/connector_platform_oauth_redirect",
+        &sim.agents[1].id,
+        "read write",
+        true,
+    )
+    .await;
+
+    let claude_cid =
+        oauth_register_client(&sim, "Claude", "https://claude.ai/api/mcp/auth_callback").await;
+    let (claude_at, claude_rt) = oauth_authorize_and_exchange(
+        &sim,
+        &claude_cid,
+        "https://claude.ai/api/mcp/auth_callback",
+        &sim.agents[0].id,
+        "read",
+        false,
+    )
+    .await;
+
+    // Verify initialize & tools/list respect read-only vs read+write scopes.
+    let (st_init, v_init) = mcp_call(
+        &sim,
+        &chatgpt_at,
+        "initialize",
+        json!({ "protocolVersion": "2025-11-25" }),
+        Some("https://chatgpt.com"),
+    )
+    .await;
+    assert_eq!(st_init, StatusCode::OK);
+    assert_eq!(v_init["result"]["protocolVersion"], "2025-11-25");
+
+    let (_, rw_tools) = mcp_call(&sim, &chatgpt_at, "tools/list", json!({}), None).await;
+    assert_eq!(rw_tools["result"]["tools"].as_array().unwrap().len(), 8);
+    let (_, ro_tools) = mcp_call(&sim, &claude_at, "tools/list", json!({}), None).await;
+    assert_eq!(ro_tools["result"]["tools"].as_array().unwrap().len(), 5);
+
+    // Verify refresh token rotation + reuse detection kills the entire token family!
+    let (st_rot, txt_rot) = sim
+        .req(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "grant_type=refresh_token&refresh_token={}&client_id={}",
+                    urlencoding::encode(&claude_rt),
+                    urlencoding::encode(&claude_cid),
+                )))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st_rot, StatusCode::OK, "refresh rotation failed: {txt_rot}");
+    let v_rot: Value = serde_json::from_str(&txt_rot).unwrap();
+    let claude_at_2 = v_rot["access_token"].as_str().unwrap().to_owned();
+    let claude_rt_2 = v_rot["refresh_token"].as_str().unwrap().to_owned();
+
+    // Replay the spent refresh token claude_rt -> MUST revoke claude_at_2 AND claude_rt_2!
+    let (st_reuse, _) = sim
+        .req(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "grant_type=refresh_token&refresh_token={}&client_id={}",
+                    urlencoding::encode(&claude_rt),
+                    urlencoding::encode(&claude_cid),
+                )))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st_reuse, StatusCode::BAD_REQUEST);
+    let (st_revoked_at, _) = mcp_call(&sim, &claude_at_2, "ping", json!({}), None).await;
+    assert_eq!(
+        st_revoked_at,
+        StatusCode::UNAUTHORIZED,
+        "reuse detection must revoke family's live access token"
+    );
+    let (st_revoked_rt, _) = sim
+        .req(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "grant_type=refresh_token&refresh_token={}&client_id={}",
+                    urlencoding::encode(&claude_rt_2),
+                    urlencoding::encode(&claude_cid),
+                )))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st_revoked_rt, StatusCode::BAD_REQUEST);
+
+    // Re-authorize Claude cleanly for the randomized DST loop.
+    let (claude_at, claude_rt) = oauth_authorize_and_exchange(
+        &sim,
+        &claude_cid,
+        "https://claude.ai/api/mcp/auth_callback",
+        &sim.agents[0].id,
+        "read",
+        false,
+    )
+    .await;
+
+    let mut clients = vec![
+        McpClient {
+            name: "chatgpt".into(),
+            agent_id: sim.agents[1].id.clone(),
+            client_id: Some(chatgpt_cid),
+            access_token: chatgpt_at,
+            refresh_token: Some(chatgpt_rt),
+            can_write: true,
+            deny_accounts: true,
+            last_cursor: None,
+        },
+        McpClient {
+            name: "claude-ro".into(),
+            agent_id: sim.agents[0].id.clone(),
+            client_id: Some(claude_cid),
+            access_token: claude_at,
+            refresh_token: Some(claude_rt),
+            can_write: false,
+            deny_accounts: false,
+            last_cursor: None,
+        },
+        McpClient {
+            name: "grok-key".into(),
+            agent_id: sim.agents[2].id.clone(),
+            client_id: None,
+            access_token: sim.agents[2].key.clone(),
+            refresh_token: None,
+            can_write: true,
+            deny_accounts: false,
+            last_cursor: None,
+        },
+    ];
+
+    // 3. Randomized fault-injected MCP + OAuth DST loop.
+    sim.faulty.set_faults(true);
+    for step in 0..steps {
+        let c_idx = sim.rng.gen_range(clients.len());
+        let roll = sim.rng.gen_range(100);
+        match roll {
+            0..=19 => {
+                // pas_list + check deny_accounts never leaks accounts/
+                let tok = clients[c_idx].access_token.clone();
+                let deny = clients[c_idx].deny_accounts;
+                let (st, v) = mcp_call(
+                    &sim,
+                    &tok,
+                    "tools/call",
+                    json!({ "name": "pas_list", "arguments": { "path": "" } }),
+                    None,
+                )
+                .await;
+                if st == StatusCode::OK && deny {
+                    let entries = &v["result"]["structuredContent"]["entries"];
+                    if let Some(arr) = entries.as_array() {
+                        assert!(
+                            arr.iter().all(|e| e["path"].as_str() != Some("accounts")
+                                && !e["path"].as_str().unwrap_or("").starts_with("accounts/")),
+                            "seed={seed} step={step}: pas_list leaked denied accounts/"
+                        );
+                    }
+                }
+            }
+            20..=34 => {
+                // pas_read on accounts/bank.md must ALWAYS be denied for deny_accounts client
+                let tok = clients[c_idx].access_token.clone();
+                let deny = clients[c_idx].deny_accounts;
+                let (st, v) = mcp_call(
+                    &sim,
+                    &tok,
+                    "tools/call",
+                    json!({ "name": "pas_read", "arguments": { "path": "accounts/bank.md" } }),
+                    None,
+                )
+                .await;
+                if st == StatusCode::OK && deny {
+                    assert_eq!(
+                        v["result"]["isError"], true,
+                        "seed={seed} step={step}: deny_accounts client read accounts/bank.md!"
+                    );
+                    assert_eq!(v["result"]["structuredContent"]["status"], 403);
+                }
+            }
+            35..=59 => {
+                // pas_write (normal, secret-bearing, protected, or root attack)
+                let tok = clients[c_idx].access_token.clone();
+                let can_write = clients[c_idx].can_write;
+                let target = match sim.rng.gen_range(4) {
+                    0 => format!("projects/mcp-{}.md", sim.rng.gen_range(5)),
+                    1 => "preferences/mcp-pref.md".to_owned(),
+                    2 => "README.md".to_owned(),
+                    _ => format!("people/mcp-{}.md", sim.rng.gen_range(4)),
+                };
+                let cur = sim.current_sha(&target).await;
+                let mut w_args = json!({
+                    "path": target,
+                    "content": format!("# MCP {step}\n\n{} by {}\n", sim.body_sentinel, clients[c_idx].name),
+                    "reason": format!("mcp step {step}"),
+                });
+                match cur {
+                    Some(sha) => w_args["if_match"] = json!(sha),
+                    None => w_args["if_none_match"] = json!("*"),
+                }
+                let (st, v) = mcp_call(
+                    &sim,
+                    &tok,
+                    "tools/call",
+                    json!({ "name": "pas_write", "arguments": w_args }),
+                    None,
+                )
+                .await;
+                if st == StatusCode::OK {
+                    if !can_write {
+                        assert_eq!(
+                            v["result"]["isError"], true,
+                            "seed={seed} step={step}: read-only client succeeded on pas_write!"
+                        );
+                        assert_eq!(v["result"]["structuredContent"]["status"], 403);
+                    } else if target == "README.md" {
+                        assert_eq!(
+                            v["result"]["isError"], true,
+                            "seed={seed} step={step}: MCP client mutated README.md!"
+                        );
+                        assert_eq!(v["result"]["structuredContent"]["status"], 403);
+                    } else if v["result"]["isError"] == false
+                        && let Some(c) = v["result"]["structuredContent"]["cursor"].as_str()
+                    {
+                        sim.observed_commits.insert(c.to_owned());
+                    }
+                }
+            }
+            60..=72 => {
+                // pas_changes + verify own pending reviews & accounts/ never leak
+                let tok = clients[c_idx].access_token.clone();
+                let agent_id = clients[c_idx].agent_id.clone();
+                let deny = clients[c_idx].deny_accounts;
+                let since = clients[c_idx].last_cursor.clone();
+                let mut args = json!({});
+                if let Some(s) = since {
+                    args["since"] = json!(s);
+                }
+                let (st, v) = mcp_call(
+                    &sim,
+                    &tok,
+                    "tools/call",
+                    json!({ "name": "pas_changes", "arguments": args }),
+                    None,
+                )
+                .await;
+                if st == StatusCode::OK && v["result"]["isError"] == false {
+                    let sc = &v["result"]["structuredContent"];
+                    if let Some(c) = sc["cursor"].as_str() {
+                        clients[c_idx].last_cursor = Some(c.to_owned());
+                    }
+                    if deny && let Some(arr) = sc["changes"].as_array() {
+                        assert!(
+                            arr.iter().all(|c| !c["path"]
+                                .as_str()
+                                .unwrap_or("")
+                                .starts_with("accounts/")),
+                            "seed={seed} step={step}: pas_changes leaked accounts/ to deny_accounts client"
+                        );
+                    }
+                    if let Some(arr) = sc["pending_reviews"].as_array() {
+                        for item in arr {
+                            let rev_id = item["id"].as_str().unwrap();
+                            let rev = sim.state.store.review(rev_id).await.unwrap().unwrap();
+                            assert_ne!(rev.agent_id, agent_id);
+                        }
+                    }
+                }
+            }
+            73..=86 => {
+                // pas_vote_review on a pending review
+                let pending: Vec<_> = sim
+                    .state
+                    .store
+                    .reviews(&sim.org_id, 50)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|r| r.status_enum() == ReviewStatus::Pending)
+                    .collect();
+                if let Some(rev) = pending.first() {
+                    let tok = clients[c_idx].access_token.clone();
+                    let can_write = clients[c_idx].can_write;
+                    let decision = if sim.rng.chance(3, 4) {
+                        "approve"
+                    } else {
+                        "reject"
+                    };
+                    let (st, v) = mcp_call(
+                        &sim,
+                        &tok,
+                        "tools/call",
+                        json!({
+                            "name": "pas_vote_review",
+                            "arguments": { "review_id": rev.id, "decision": decision, "reason": "mcp dst" }
+                        }),
+                        None,
+                    )
+                    .await;
+                    if st == StatusCode::OK {
+                        if !can_write || rev.agent_id == clients[c_idx].agent_id {
+                            assert_eq!(v["result"]["isError"], true);
+                            assert_eq!(v["result"]["structuredContent"]["status"], 403);
+                        } else if v["result"]["isError"] == false
+                            && let Some(c) = v["result"]["structuredContent"]["cursor"].as_str()
+                        {
+                            sim.observed_commits.insert(c.to_owned());
+                        }
+                    }
+                }
+            }
+            _ => {
+                // Advance clock past 1h access token TTL -> verify old access token returns 401,
+                // then rotate refresh token and continue!
+                sim.clock.advance(pas::oauth::ACCESS_TOKEN_TTL_SECS + 5);
+                sim.state.store.purge().await.unwrap();
+                for c in &mut clients {
+                    if let (Some(cid), Some(rt)) = (c.client_id.clone(), c.refresh_token.clone()) {
+                        let (st_exp, _) =
+                            mcp_call(&sim, &c.access_token, "ping", json!({}), None).await;
+                        assert_eq!(st_exp, StatusCode::UNAUTHORIZED);
+                        let (st_r, txt_r) = sim
+                            .req(
+                                Request::builder()
+                                    .method("POST")
+                                    .uri("/oauth/token")
+                                    .header("content-type", "application/x-www-form-urlencoded")
+                                    .body(Body::from(format!(
+                                        "grant_type=refresh_token&refresh_token={}&client_id={}",
+                                        urlencoding::encode(&rt),
+                                        urlencoding::encode(&cid),
+                                    )))
+                                    .unwrap(),
+                            )
+                            .await;
+                        assert_eq!(st_r, StatusCode::OK, "refresh after TTL failed: {txt_r}");
+                        let v: Value = serde_json::from_str(&txt_r).unwrap();
+                        c.access_token = v["access_token"].as_str().unwrap().to_owned();
+                        c.refresh_token = Some(v["refresh_token"].as_str().unwrap().to_owned());
+                    }
+                }
+            }
+        }
+        sim.assert_invariants(step).await;
+    }
+
+    // 4. Revoking chatgpt's agent immediately kills BOTH its OAuth access token AND refresh token!
+    sim.state
+        .store
+        .revoke_agent(&clients[0].agent_id)
+        .await
+        .unwrap();
+    let (st_dead_at, _) = mcp_call(&sim, &clients[0].access_token, "ping", json!({}), None).await;
+    assert_eq!(st_dead_at, StatusCode::UNAUTHORIZED);
+    let (st_dead_rt, _) = sim
+        .req(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "grant_type=refresh_token&refresh_token={}&client_id={}",
+                    urlencoding::encode(clients[0].refresh_token.as_deref().unwrap()),
+                    urlencoding::encode(clients[0].client_id.as_deref().unwrap()),
+                )))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st_dead_rt, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn dst_mcp_oauth_simulation() {
+    if let Ok(raw) = std::env::var("PAS_DST_SEED") {
+        let seed: u64 = raw.trim().parse().expect("PAS_DST_SEED must be u64");
+        run_mcp_oauth_seed(seed, 50).await;
+        return;
+    }
+    let count: u64 = std::env::var("PAS_DST_SEEDS")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(10);
+    for seed in 1..=count {
+        run_mcp_oauth_seed(seed * 0x517C_C1B7 + 3, 40).await;
+    }
+}

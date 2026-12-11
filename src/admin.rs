@@ -225,12 +225,16 @@ pub async fn github_callback(
         .store
         .create_session("admin", &org.id, ADMIN_SESSION_TTL, false)
         .await?;
+    let return_to =
+        crate::web::safe_oauth_return(jar.get(crate::web::OAUTH_RETURN_COOKIE).map(|c| c.value()));
+    let jar = jar.remove(removal(crate::web::OAUTH_RETURN_COOKIE, "/"));
     let jar = jar.add(session_cookie(
         s.token,
         ADMIN_SESSION_TTL,
         st.cfg.secure_cookies(),
     ));
-    Ok((jar, refresh_to("/", &note)).into_response())
+    let dest = return_to.as_deref().unwrap_or("/");
+    Ok((jar, refresh_to(dest, &note)).into_response())
 }
 
 /// A README shorter than this is a stub (GitHub's "# memory"), safe to replace.
@@ -419,12 +423,16 @@ pub async fn dev_login(State(st): State<Shared>, jar: CookieJar) -> ApiResult<Re
         .store
         .create_session("admin", &org.id, ADMIN_SESSION_TTL, false)
         .await?;
+    let return_to =
+        crate::web::safe_oauth_return(jar.get(crate::web::OAUTH_RETURN_COOKIE).map(|c| c.value()));
+    let jar = jar.remove(removal(crate::web::OAUTH_RETURN_COOKIE, "/"));
     let jar = jar.add(session_cookie(
         s.token,
         ADMIN_SESSION_TTL,
         st.cfg.secure_cookies(),
     ));
-    Ok((jar, refresh_to("/", "Signed in (dev).")).into_response())
+    let dest = return_to.as_deref().unwrap_or("/");
+    Ok((jar, refresh_to(dest, "Signed in (dev).")).into_response())
 }
 
 pub async fn setup(State(st): State<Shared>, Admin(p): Admin) -> ApiResult<Html<String>> {

@@ -472,6 +472,18 @@ impl Store {
             .bind(agent_id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query("delete from oauth_codes where agent_id = ?")
+            .bind(agent_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("delete from oauth_tokens where agent_id = ?")
+            .bind(agent_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("delete from oauth_refresh_tokens where agent_id = ?")
+            .bind(agent_id)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await
     }
 
@@ -742,6 +754,7 @@ impl Store {
             .bind(t.saturating_sub(86400))
             .execute(&self.pool)
             .await?;
+        self.purge_oauth(t).await?;
         let _recovered = self.recover_stuck_reviews().await?;
         Ok(())
     }
@@ -1080,4 +1093,298 @@ impl Store {
         shas.extend(legacy);
         Ok(shas.into_iter().map(|(s,)| s).collect())
     }
+
+    // ---- OAuth 2.1 (MCP remote clients) ----
+
+    async fn purge_oauth(&self, t: i64) -> sqlx::Result<()> {
+        sqlx::query("delete from oauth_codes where expires_at <= ?")
+            .bind(t)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("delete from oauth_tokens where expires_at <= ? or revoked_at is not null")
+            .bind(t)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(
+            "delete from oauth_refresh_tokens where expires_at <= ? or (revoked_at is not null and revoked_at <= ?)",
+        )
+        .bind(t)
+        .bind(t.saturating_sub(86400))
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "delete from oauth_clients where created_at <= ? \
+             and client_id not in (select distinct client_id from oauth_tokens) \
+             and client_id not in (select distinct client_id from oauth_refresh_tokens)",
+        )
+        .bind(t.saturating_sub(30 * 86400))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn create_oauth_client(
+        &self,
+        client_name: &str,
+        redirect_uris: &[String],
+    ) -> sqlx::Result<OAuthClient> {
+        let client_id = new_id("pmc");
+        let uris_json = serde_json::to_string(redirect_uris).unwrap_or_else(|_| "[]".into());
+        sqlx::query(
+            "insert into oauth_clients (client_id, client_name, redirect_uris, created_at) values (?,?,?,?)",
+        )
+        .bind(&client_id)
+        .bind(client_name)
+        .bind(&uris_json)
+        .bind(self.now())
+        .execute(&self.pool)
+        .await?;
+        self.oauth_client(&client_id)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)
+    }
+
+    pub async fn oauth_client(&self, client_id: &str) -> sqlx::Result<Option<OAuthClient>> {
+        sqlx::query_as("select * from oauth_clients where client_id = ?")
+            .bind(client_id)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    pub async fn create_oauth_code(&self, c: NewOAuthCode<'_>) -> sqlx::Result<String> {
+        let code = format!("pmc_code_{}", crate::crypto::random_token(32));
+        let deny_json = serde_json::to_string(c.deny_prefixes).unwrap_or_else(|_| "[]".into());
+        sqlx::query(
+            "insert into oauth_codes (code_hash, client_id, redirect_uri, code_challenge, resource, org_id, agent_id, scope, deny_prefixes, expires_at) \
+             values (?,?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(sha256(code.as_bytes()))
+        .bind(c.client_id)
+        .bind(c.redirect_uri)
+        .bind(c.code_challenge)
+        .bind(c.resource)
+        .bind(c.org_id)
+        .bind(c.agent_id)
+        .bind(c.scope)
+        .bind(&deny_json)
+        .bind(self.now() + c.ttl_secs)
+        .execute(&self.pool)
+        .await?;
+        Ok(code)
+    }
+
+    /// Atomically consumes a single-use authorization code if unused and unexpired.
+    pub async fn consume_oauth_code(&self, code: &str) -> sqlx::Result<Option<OAuthCode>> {
+        let hash = sha256(code.as_bytes());
+        let t = self.now();
+        let mut tx = self.pool.begin().await?;
+        let r = sqlx::query(
+            "update oauth_codes set used_at = ? where code_hash = ? and used_at is null and expires_at > ?",
+        )
+        .bind(t)
+        .bind(&hash)
+        .bind(t)
+        .execute(&mut *tx)
+        .await?;
+        if r.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let row: Option<OAuthCode> =
+            sqlx::query_as("select * from oauth_codes where code_hash = ?")
+                .bind(&hash)
+                .fetch_optional(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_oauth_token_pair(
+        &self,
+        family_id: Option<&str>,
+        client_id: &str,
+        org_id: &str,
+        agent_id: &str,
+        scope: &str,
+        deny_prefixes_json: &str,
+        resource: Option<&str>,
+        access_ttl: i64,
+        refresh_ttl: i64,
+    ) -> sqlx::Result<(String, String)> {
+        let fam = family_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| new_id("fam"));
+        let access = format!("pmt_{}", crate::crypto::random_token(32));
+        let refresh = format!("pmr_{}", crate::crypto::random_token(32));
+        let t = self.now();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "insert into oauth_tokens (token_hash, family_id, client_id, org_id, agent_id, scope, deny_prefixes, resource, expires_at, created_at) \
+             values (?,?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(sha256(access.as_bytes()))
+        .bind(&fam)
+        .bind(client_id)
+        .bind(org_id)
+        .bind(agent_id)
+        .bind(scope)
+        .bind(deny_prefixes_json)
+        .bind(resource)
+        .bind(t + access_ttl)
+        .bind(t)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "insert into oauth_refresh_tokens (token_hash, family_id, client_id, org_id, agent_id, scope, deny_prefixes, resource, expires_at, created_at) \
+             values (?,?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(sha256(refresh.as_bytes()))
+        .bind(&fam)
+        .bind(client_id)
+        .bind(org_id)
+        .bind(agent_id)
+        .bind(scope)
+        .bind(deny_prefixes_json)
+        .bind(resource)
+        .bind(t + refresh_ttl)
+        .bind(t)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((access, refresh))
+    }
+
+    pub async fn oauth_token(&self, access_token: &str) -> sqlx::Result<Option<OAuthToken>> {
+        sqlx::query_as(
+            "select * from oauth_tokens where token_hash = ? and revoked_at is null and expires_at > ?",
+        )
+        .bind(sha256(access_token.as_bytes()))
+        .bind(self.now())
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    pub async fn oauth_refresh_token(
+        &self,
+        refresh_token: &str,
+    ) -> sqlx::Result<Option<OAuthRefreshToken>> {
+        sqlx::query_as("select * from oauth_refresh_tokens where token_hash = ?")
+            .bind(sha256(refresh_token.as_bytes()))
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    /// Marks a refresh token rotated once; returns `false` if already rotated or revoked.
+    pub async fn mark_refresh_rotated(&self, refresh_token: &str) -> sqlx::Result<bool> {
+        let r = sqlx::query(
+            "update oauth_refresh_tokens set rotated_at = ? \
+             where token_hash = ? and rotated_at is null and revoked_at is null and expires_at > ?",
+        )
+        .bind(self.now())
+        .bind(sha256(refresh_token.as_bytes()))
+        .bind(self.now())
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    /// Revokes every access and refresh token in `family_id` (used on refresh-token reuse detection).
+    pub async fn revoke_oauth_family(&self, family_id: &str) -> sqlx::Result<()> {
+        let t = self.now();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "update oauth_tokens set revoked_at = ? where family_id = ? and revoked_at is null",
+        )
+        .bind(t)
+        .bind(family_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "update oauth_refresh_tokens set revoked_at = ? where family_id = ? and revoked_at is null",
+        )
+        .bind(t)
+        .bind(family_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
+    }
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct OAuthClient {
+    pub client_id: String,
+    pub client_name: String,
+    pub redirect_uris: String,
+    pub created_at: i64,
+}
+
+impl OAuthClient {
+    pub fn redirect_uri_list(&self) -> Vec<String> {
+        serde_json::from_str(&self.redirect_uris).unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct OAuthCode {
+    pub code_hash: Vec<u8>,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub code_challenge: String,
+    pub resource: Option<String>,
+    pub org_id: String,
+    pub agent_id: String,
+    pub scope: String,
+    pub deny_prefixes: String,
+    pub expires_at: i64,
+    pub used_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct OAuthToken {
+    pub token_hash: Vec<u8>,
+    pub family_id: String,
+    pub client_id: String,
+    pub org_id: String,
+    pub agent_id: String,
+    pub scope: String,
+    pub deny_prefixes: String,
+    pub resource: Option<String>,
+    pub expires_at: i64,
+    pub created_at: i64,
+    pub revoked_at: Option<i64>,
+}
+
+impl OAuthToken {
+    pub fn deny_prefix_list(&self) -> Vec<String> {
+        serde_json::from_str(&self.deny_prefixes).unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct OAuthRefreshToken {
+    pub token_hash: Vec<u8>,
+    pub family_id: String,
+    pub client_id: String,
+    pub org_id: String,
+    pub agent_id: String,
+    pub scope: String,
+    pub deny_prefixes: String,
+    pub resource: Option<String>,
+    pub expires_at: i64,
+    pub created_at: i64,
+    pub rotated_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+}
+
+pub struct NewOAuthCode<'a> {
+    pub client_id: &'a str,
+    pub redirect_uri: &'a str,
+    pub code_challenge: &'a str,
+    pub resource: Option<&'a str>,
+    pub org_id: &'a str,
+    pub agent_id: &'a str,
+    pub scope: &'a str,
+    pub deny_prefixes: &'a [String],
+    pub ttl_secs: i64,
 }

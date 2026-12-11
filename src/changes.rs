@@ -65,7 +65,7 @@ pub async fn changes(
     Ok(resp)
 }
 
-fn validate_cursor(since: Option<&str>) -> ApiResult<()> {
+pub(crate) fn validate_cursor(since: Option<&str>) -> ApiResult<()> {
     if let Some(s) = since
         && (!s.chars().all(|c| c.is_ascii_hexdigit()) || s.len() > 64)
     {
@@ -101,7 +101,7 @@ async fn load_or_render(
     Ok(rendered)
 }
 
-async fn fetch_delta(
+pub(crate) async fn fetch_delta(
     st: &Shared,
     repo: &RepoRef,
     since: Option<&str>,
